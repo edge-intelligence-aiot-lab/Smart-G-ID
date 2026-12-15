@@ -2,138 +2,286 @@
 import json
 import tkinter as tk
 import customtkinter as ctk
-from qr_helper import make_qr_pil_image
 from PIL import Image
-from config import BG_LIGHT
+from qr_helper import make_qr_pil_image
 
 
 class LoginScreen(ctk.CTkFrame):
     """Full-screen CustomTkinter login screen powered by BLE QR handshake."""
 
-    CARD_BG = "#FFFFFF"
-    TEXT_PRIMARY = "#111827"
-    TEXT_SECONDARY = "#4B5563"
-    ACCENT_BG = "#2563EB"
-    ACCENT_HOVER = "#1D4ED8"
-    STATUS_IDLE_BG = "#E5E7EB"
-    STATUS_IDLE_FG = "#1F2937"
-    STATUS_BUSY_BG = "#DBEAFE"
-    STATUS_BUSY_FG = "#1E40AF"
-    STATUS_OK_BG = "#DCFCE7"
-    STATUS_OK_FG = "#166534"
+    # Shared High-Contrast Agri-Tech Palette (matches all updated kiosk screens)
+    CANVAS_BG = "#F1F5F9"
+    HEADER_BG = "#FFFFFF"
+    HEADER_BORDER = "#CBD5E1"
+    SURFACE_BG = "#FFFFFF"
+    SUBTLE_BG = "#F8FAFC"
+    CARD_BORDER = "#E2E8F0"
+    TEXT_PRIMARY = "#0F172A"
+    TEXT_SECONDARY = "#334155"
+    TEXT_MUTED = "#64748B"
+
+    BRAND_TEAL = "#0D9488"
+    BRAND_TEAL_HOVER = "#0F766E"
+    BRAND_TEAL_SOFT = "#F0FDFA"
+    BRAND_TEAL_BORDER = "#99F6E4"
+
+    STATUS_IDLE_BG = "#F8FAFC"
+    STATUS_IDLE_BORDER = "#E2E8F0"
+    STATUS_IDLE_HDR = "#64748B"
+    STATUS_IDLE_FG = "#0F172A"
+
+    STATUS_BUSY_BG = "#F0FDFA"
+    STATUS_BUSY_BORDER = "#99F6E4"
+    STATUS_BUSY_HDR = "#0D9488"
+    STATUS_BUSY_FG = "#0F766E"
+
+    STATUS_OK_BG = "#ECFDF5"
+    STATUS_OK_BORDER = "#A7F3D0"
+    STATUS_OK_HDR = "#059669"
+    STATUS_OK_FG = "#065F46"
+
     STATUS_ERR_BG = "#FEE2E2"
-    STATUS_ERR_FG = "#991B1B"
+    STATUS_ERR_BORDER = "#EF4444"
+    STATUS_ERR_HDR = "#DC2626"
+    STATUS_ERR_FG = "#B91C1C"
 
     def __init__(self, parent, controller, qr_size=260, allow_dev_bypass=False):
-        super().__init__(parent, fg_color=BG_LIGHT)
+        super().__init__(parent, fg_color=self.CANVAS_BG)
         self.controller = controller
         self.qr_size = qr_size
         self.allow_dev_bypass = allow_dev_bypass
 
+        self.qr_label = None
         self._qr_ctk_image = None
         self._retry_job = None
         self._transition_job = None
         self._retry_count = 0
         self._is_active = False
 
+        # Typography
+        self.title_font = ctk.CTkFont(family="Arial", size=22, weight="bold")
+        self.sub_font = ctk.CTkFont(family="Arial", size=13)
+        self.section_font = ctk.CTkFont(family="Arial", size=11, weight="bold")
+        self.card_heading_font = ctk.CTkFont(family="Arial", size=20, weight="bold")
+        self.step_num_font = ctk.CTkFont(family="Arial", size=12, weight="bold")
+        self.step_text_font = ctk.CTkFont(family="Arial", size=14)
+        self.status_val_font = ctk.CTkFont(family="Arial", size=16, weight="bold")
+        self.meta_font = ctk.CTkFont(family="Courier", size=12, weight="bold")
+        self.btn_font = ctk.CTkFont(family="Arial", size=14, weight="bold")
+        self.qr_msg_font = ctk.CTkFont(family="Arial", size=15, weight="bold")
+
         self._build_ui()
 
     def _build_ui(self):
-        card = ctk.CTkFrame(
+        # --- High-Contrast Top Navigation Bar ---
+        header = ctk.CTkFrame(
             self,
-            fg_color=self.CARD_BG,
-            corner_radius=18,
-            border_width=1,
-            border_color="#E5E7EB",
+            height=84,
+            corner_radius=0,
+            fg_color=self.HEADER_BG,
         )
-        card.place(relx=0.5, rely=0.5, anchor="center")
+        header.pack(fill="x", side="top")
+        header.pack_propagate(False)
 
-        # --- Left column: QR code ---
-        left_col = ctk.CTkFrame(card, fg_color="transparent")
-        left_col.grid(row=0, column=0, padx=(32, 24), pady=32, sticky="ns")
+        ctk.CTkFrame(
+            self,
+            height=2,
+            corner_radius=0,
+            fg_color=self.HEADER_BORDER,
+        ).pack(fill="x", side="top")
 
-        qr_box = ctk.CTkFrame(
-            left_col,
+        # Left: Accent bar + Terminal Title & Subtitle
+        title_box = ctk.CTkFrame(header, fg_color="transparent")
+        title_box.pack(side="left", fill="y", padx=(20, 10), pady=16)
+
+        ctk.CTkFrame(
+            title_box,
+            width=4,
+            corner_radius=2,
+            fg_color=self.BRAND_TEAL,
+        ).pack(side="left", fill="y", padx=(0, 12), pady=2)
+
+        text_col = ctk.CTkFrame(title_box, fg_color="transparent")
+        text_col.pack(side="left", fill="y")
+
+        ctk.CTkLabel(
+            text_col,
+            text="Smart G-ID",
+            font=self.title_font,
+            text_color=self.TEXT_PRIMARY,
+            anchor="w",
+        ).pack(anchor="w")
+
+        ctk.CTkLabel(
+            text_col,
+            text="Kiosk Login  |  Bluetooth QR Authentication",
+            font=self.sub_font,
+            text_color=self.TEXT_MUTED,
+            anchor="w",
+        ).pack(anchor="w", pady=(2, 0))
+
+        # --- Main Two-Column Body ---
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(expand=True, fill="both", padx=20, pady=16)
+
+        # Left Card: QR Code & Bluetooth Adapter Info
+        qr_card = ctk.CTkFrame(
+            body,
+            fg_color=self.SURFACE_BG,
+            corner_radius=14,
+            border_width=1,
+            border_color=self.CARD_BORDER,
+        )
+        qr_card.pack(side="left", fill="y", padx=(0, 16))
+
+        qr_inner = ctk.CTkFrame(qr_card, fg_color="transparent")
+        qr_inner.pack(expand=True, padx=26, pady=18)
+
+        ctk.CTkLabel(
+            qr_inner,
+            text="LOGIN QR CODE",
+            font=self.section_font,
+            text_color=self.TEXT_MUTED,
+        ).pack(pady=(0, 10))
+
+        box_dim = self.qr_size + 24
+        self.qr_box = ctk.CTkFrame(
+            qr_inner,
+            width=box_dim,
+            height=box_dim,
             fg_color="#FFFFFF",
             corner_radius=12,
             border_width=2,
-            border_color="#E5E7EB",
+            border_color=self.CARD_BORDER,
         )
-        qr_box.pack(pady=(0, 10))
+        self.qr_box.pack(pady=(0, 14))
+        self.qr_box.pack_propagate(False)
 
-        self.qr_label = ctk.CTkLabel(
-            qr_box,
-            text="Starting\nBluetooth...",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            text_color=self.TEXT_SECONDARY,
-            width=self.qr_size,
-            height=self.qr_size,
+        self._set_qr_display(text="Starting\nBluetooth...")
+
+        device_box = ctk.CTkFrame(
+            qr_inner,
+            width=box_dim,
+            height=46,
+            corner_radius=10,
+            fg_color=self.SUBTLE_BG,
+            border_width=1,
+            border_color=self.CARD_BORDER,
         )
-        self.qr_label.pack(padx=12, pady=12)
+        device_box.pack()
+        device_box.pack_propagate(False)
 
         self.device_label = ctk.CTkLabel(
-            left_col,
+            device_box,
             text="Bluetooth: Initializing...",
-            font=ctk.CTkFont(size=12),
+            font=self.meta_font,
             text_color=self.TEXT_SECONDARY,
         )
-        self.device_label.pack()
+        self.device_label.pack(expand=True, padx=10)
 
-        # --- Right column: Instructions, status, actions ---
-        right_col = ctk.CTkFrame(card, fg_color="transparent", width=380)
-        right_col.grid(row=0, column=1, padx=(12, 36), pady=32, sticky="nsew")
+        # Right Card: Instructions, Authentication Status & Actions
+        info_card = ctk.CTkFrame(
+            body,
+            fg_color=self.SURFACE_BG,
+            corner_radius=14,
+            border_width=1,
+            border_color=self.CARD_BORDER,
+        )
+        info_card.pack(side="left", expand=True, fill="both")
+
+        info_inner = ctk.CTkFrame(info_card, fg_color="transparent")
+        info_inner.pack(expand=True, fill="both", padx=26, pady=22)
 
         ctk.CTkLabel(
-            right_col,
-            text="Kiosk Login",
-            font=ctk.CTkFont(size=28, weight="bold"),
+            info_inner,
+            text="Scan with Goat Manager App",
+            font=self.card_heading_font,
             text_color=self.TEXT_PRIMARY,
             anchor="w",
-        ).pack(fill="x", pady=(4, 10))
+        ).pack(fill="x", pady=(0, 14))
 
-        ctk.CTkLabel(
-            right_col,
-            text=(
-                "1. Open the Goat Manager app on your phone.\n"
-                "2. Tap 'Login to Kiosk' and scan this QR code.\n"
-                "3. Keep your phone close while your account\n"
-                "    and goat list sync to this terminal."
-            ),
-            font=ctk.CTkFont(size=15),
-            text_color=self.TEXT_SECONDARY,
-            justify="left",
-            anchor="w",
-        ).pack(fill="x", pady=(0, 22))
+        steps = [
+            "Open the Goat Manager app on your phone.",
+            "Tap 'Login to Kiosk' and scan this QR code.",
+            "Keep your phone close while your account and goat list sync to this terminal.",
+        ]
+        for idx, text in enumerate(steps, start=1):
+            row = ctk.CTkFrame(info_inner, fg_color="transparent")
+            row.pack(fill="x", pady=6)
 
+            badge = ctk.CTkFrame(
+                row,
+                width=28,
+                height=28,
+                corner_radius=14,
+                fg_color=self.BRAND_TEAL_SOFT,
+                border_width=1,
+                border_color=self.BRAND_TEAL_BORDER,
+            )
+            badge.pack(side="left", padx=(0, 12), anchor="n")
+            badge.pack_propagate(False)
+
+            ctk.CTkLabel(
+                badge,
+                text=str(idx),
+                font=self.step_num_font,
+                text_color=self.BRAND_TEAL_HOVER,
+            ).pack(expand=True)
+
+            ctk.CTkLabel(
+                row,
+                text=text,
+                font=self.step_text_font,
+                text_color=self.TEXT_SECONDARY,
+                anchor="w",
+                justify="left",
+                wraplength=500,
+            ).pack(side="left", fill="x", expand=True)
+
+        # Status Readout Box
         self.status_box = ctk.CTkFrame(
-            right_col,
+            info_inner,
+            height=96,
+            corner_radius=12,
             fg_color=self.STATUS_IDLE_BG,
-            corner_radius=10,
+            border_width=2,
+            border_color=self.STATUS_IDLE_BORDER,
         )
-        self.status_box.pack(fill="x", pady=(0, 22))
+        self.status_box.pack(fill="x", pady=(20, 18))
+        self.status_box.pack_propagate(False)
+
+        self.status_hdr_lbl = ctk.CTkLabel(
+            self.status_box,
+            text="AUTHENTICATION STATUS",
+            font=self.section_font,
+            text_color=self.STATUS_IDLE_HDR,
+        )
+        self.status_hdr_lbl.pack(pady=(14, 0))
 
         self.status_label = ctk.CTkLabel(
             self.status_box,
             text="Initializing Bluetooth...",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=self.status_val_font,
             text_color=self.STATUS_IDLE_FG,
-            wraplength=340,
-            justify="left",
-            anchor="w",
+            wraplength=520,
+            justify="center",
         )
-        self.status_label.pack(fill="x", padx=16, pady=12)
+        self.status_label.pack(expand=True, padx=16, pady=(0, 10))
 
-        btn_row = ctk.CTkFrame(right_col, fg_color="transparent")
-        btn_row.pack(fill="x")
+        # Action Buttons
+        btn_row = ctk.CTkFrame(info_inner, fg_color="transparent")
+        btn_row.pack(side="bottom", fill="x")
 
         self.refresh_btn = ctk.CTkButton(
             btn_row,
             text="Refresh QR Code",
-            font=ctk.CTkFont(size=15, weight="bold"),
-            fg_color=self.ACCENT_BG,
-            hover_color=self.ACCENT_HOVER,
-            height=44,
+            width=190,
+            height=48,
             corner_radius=10,
+            font=self.btn_font,
+            fg_color=self.BRAND_TEAL,
+            hover_color=self.BRAND_TEAL_HOVER,
+            text_color="#FFFFFF",
             command=self.refresh_qr,
         )
         self.refresh_btn.pack(side="left")
@@ -142,14 +290,36 @@ class LoginScreen(ctk.CTkFrame):
             ctk.CTkButton(
                 btn_row,
                 text="Offline Dev Login",
-                font=ctk.CTkFont(size=13),
-                fg_color="#E5E7EB",
-                hover_color="#D1D5DB",
-                text_color="#1F2937",
-                height=44,
+                width=170,
+                height=48,
                 corner_radius=10,
+                font=self.btn_font,
+                fg_color="#F1F5F9",
+                hover_color="#E2E8F0",
+                text_color=self.TEXT_PRIMARY,
+                border_width=1,
+                border_color="#94A3B8",
                 command=self._dev_bypass,
             ).pack(side="right", padx=(12, 0))
+
+    def _set_qr_display(self, ctk_img=None, text="", is_error=False):
+        if self.qr_label is not None:
+            self.qr_label.destroy()
+            self.qr_label = None
+
+        self._qr_ctk_image = ctk_img
+        if ctk_img is not None:
+            self.qr_label = ctk.CTkLabel(self.qr_box, text="", image=ctk_img)
+        else:
+            self.qr_label = ctk.CTkLabel(
+                self.qr_box,
+                text=text,
+                font=self.qr_msg_font,
+                text_color=self.STATUS_ERR_FG if is_error else self.TEXT_MUTED,
+                justify="center",
+                wraplength=self.qr_size - 20,
+            )
+        self.qr_label.pack(expand=True, fill="both", padx=12, pady=12)
 
     # --- SCREEN LIFECYCLE HOOKS (Called by SmartScaleApp.show_frame) ---
     def on_show(self):
@@ -167,7 +337,11 @@ class LoginScreen(ctk.CTkFrame):
 
     def refresh_qr(self):
         self._set_status(
-            "Generating new QR code...", self.STATUS_IDLE_BG, self.STATUS_IDLE_FG
+            "Generating new QR code...",
+            self.STATUS_IDLE_BG,
+            self.STATUS_IDLE_FG,
+            self.STATUS_IDLE_BORDER,
+            self.STATUS_IDLE_HDR,
         )
         self.on_show()
 
@@ -198,14 +372,22 @@ class LoginScreen(ctk.CTkFrame):
                     "Starting Bluetooth adapter...",
                     self.STATUS_IDLE_BG,
                     self.STATUS_IDLE_FG,
+                    self.STATUS_IDLE_BORDER,
+                    self.STATUS_IDLE_HDR,
                 )
                 self._retry_job = self.after(500, self._begin_ble_login)
                 return
 
             err = ble.last_error or "Bluetooth adapter unavailable."
-            self._set_status(f"BLE Error: {err}", self.STATUS_ERR_BG, self.STATUS_ERR_FG)
+            self._set_status(
+                f"BLE Error: {err}",
+                self.STATUS_ERR_BG,
+                self.STATUS_ERR_FG,
+                self.STATUS_ERR_BORDER,
+                self.STATUS_ERR_HDR,
+            )
             self.device_label.configure(text="Bluetooth: Offline")
-            self.qr_label.configure(image=None, text="Bluetooth\nUnavailable")
+            self._set_qr_display(text="Bluetooth\nUnavailable", is_error=True)
             return
 
         self._render_qr(payload)
@@ -213,7 +395,11 @@ class LoginScreen(ctk.CTkFrame):
             text=f"{payload.get('deviceId', 'GoatPi')}  |  {payload.get('mac', '')}"
         )
         self._set_status(
-            "Waiting for phone scan...", self.STATUS_IDLE_BG, self.STATUS_IDLE_FG
+            "Waiting for phone scan...",
+            self.STATUS_IDLE_BG,
+            self.STATUS_IDLE_FG,
+            self.STATUS_IDLE_BORDER,
+            self.STATUS_IDLE_HDR,
         )
 
     def _render_qr(self, payload):
@@ -223,10 +409,10 @@ class LoginScreen(ctk.CTkFrame):
         resample = getattr(Image, "Resampling", Image).NEAREST
         img = img.resize((self.qr_size, self.qr_size), resample)
 
-        self._qr_ctk_image = ctk.CTkImage(
+        ctk_img = ctk.CTkImage(
             light_image=img, dark_image=img, size=(self.qr_size, self.qr_size)
         )
-        self.qr_label.configure(image=self._qr_ctk_image, text="")
+        self._set_qr_display(ctk_img=ctk_img)
 
     # --- THREAD-SAFE BLE CALLBACKS ---
     def _safe_after(self, delay_ms, fn, *args):
@@ -249,13 +435,37 @@ class LoginScreen(ctk.CTkFrame):
 
         lower = message.lower()
         if "welcome" in lower or "complete" in lower:
-            self._set_status(message, self.STATUS_OK_BG, self.STATUS_OK_FG)
+            self._set_status(
+                message,
+                self.STATUS_OK_BG,
+                self.STATUS_OK_FG,
+                self.STATUS_OK_BORDER,
+                self.STATUS_OK_HDR,
+            )
         elif any(w in lower for w in ("error", "invalid", "too large", "disconnected")):
-            self._set_status(message, self.STATUS_ERR_BG, self.STATUS_ERR_FG)
+            self._set_status(
+                message,
+                self.STATUS_ERR_BG,
+                self.STATUS_ERR_FG,
+                self.STATUS_ERR_BORDER,
+                self.STATUS_ERR_HDR,
+            )
         elif any(w in lower for w in ("authenticating", "connected", "receiving", "updating")):
-            self._set_status(message, self.STATUS_BUSY_BG, self.STATUS_BUSY_FG)
+            self._set_status(
+                message,
+                self.STATUS_BUSY_BG,
+                self.STATUS_BUSY_FG,
+                self.STATUS_BUSY_BORDER,
+                self.STATUS_BUSY_HDR,
+            )
         else:
-            self._set_status(message, self.STATUS_IDLE_BG, self.STATUS_IDLE_FG)
+            self._set_status(
+                message,
+                self.STATUS_IDLE_BG,
+                self.STATUS_IDLE_FG,
+                self.STATUS_IDLE_BORDER,
+                self.STATUS_IDLE_HDR,
+            )
 
     def _handle_login_complete(self, result):
         if not self._is_active:
@@ -265,12 +475,19 @@ class LoginScreen(ctk.CTkFrame):
         self.refresh_btn.configure(state="disabled")
 
         account = result.get("account", {})
-        name = account.get("name") or account.get("email") or account.get("id") or "User"
+        name = (
+            account.get("name")
+            or account.get("email")
+            or account.get("id")
+            or "User"
+        )
         count = result.get("syncedCount", 0)
         self._set_status(
             f"Logged in as {name} ({count} goat{'s' if count != 1 else ''} loaded)",
             self.STATUS_OK_BG,
             self.STATUS_OK_FG,
+            self.STATUS_OK_BORDER,
+            self.STATUS_OK_HDR,
         )
 
         self._transition_job = self._safe_after(800, self._finish_login, result)
@@ -279,15 +496,30 @@ class LoginScreen(ctk.CTkFrame):
         self._transition_job = None
         self.controller.on_login_success(result)
 
-    def _set_status(self, text, bg_color, fg_color):
-        self.status_box.configure(fg_color=bg_color)
+    def _set_status(
+        self,
+        text,
+        bg_color,
+        fg_color,
+        border_color=None,
+        hdr_color=None,
+    ):
+        self.status_box.configure(
+            fg_color=bg_color,
+            border_color=border_color or self.CARD_BORDER,
+        )
+        self.status_hdr_lbl.configure(text_color=hdr_color or fg_color)
         self.status_label.configure(text=text, text_color=fg_color)
 
     def _dev_bypass(self):
         self.on_hide()
         self.controller.on_login_success(
             {
-                "account": {"id": "dev_local", "name": "Dev Account", "email": "dev@local"},
+                "account": {
+                    "id": "dev_local",
+                    "name": "Dev Account",
+                    "email": "dev@local",
+                },
                 "goats": [],
                 "accountChanged": False,
                 "syncedCount": 0,

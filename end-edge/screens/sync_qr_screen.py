@@ -2,13 +2,37 @@
 import json
 import queue
 import customtkinter as ctk
-from config import BG_LIGHT, THEME_GREEN
 from qr_helper import make_qr_pil_image
 
 
 class SyncQrScreen(ctk.CTkFrame):
+    # Shared High-Contrast Agri-Tech Palette (matches all updated screens)
+    CANVAS_BG = "#F1F5F9"
+    HEADER_BG = "#FFFFFF"
+    HEADER_BORDER = "#CBD5E1"
+    SURFACE_BG = "#FFFFFF"
+    SUBTLE_BG = "#F8FAFC"
+    CARD_BORDER = "#E2E8F0"
+    TEXT_PRIMARY = "#0F172A"
+    TEXT_SECONDARY = "#334155"
+    TEXT_MUTED = "#64748B"
+
+    BRAND_TEAL = "#0D9488"
+    BRAND_TEAL_HOVER = "#0F766E"
+    BRAND_TEAL_SOFT = "#F0FDFA"
+    BRAND_TEAL_BORDER = "#99F6E4"
+
+    SUCCESS_BG = "#ECFDF5"
+    SUCCESS_BORDER = "#A7F3D0"
+    SUCCESS_LABEL = "#059669"
+    SUCCESS_TEXT = "#065F46"
+
+    ERROR_BG = "#FEE2E2"
+    ERROR_BORDER = "#EF4444"
+    ERROR_TEXT = "#B91C1C"
+
     def __init__(self, parent, controller):
-        super().__init__(parent, fg_color=BG_LIGHT)
+        super().__init__(parent, fg_color=self.CANVAS_BG)
         self.controller = controller
         self.qr_label = None
         self.qr_ctk_img = None
@@ -17,98 +41,247 @@ class SyncQrScreen(ctk.CTkFrame):
         self._ui_queue = queue.Queue()
         self._is_visible = False
 
+        # Typography
+        self.title_font = ctk.CTkFont(family="Arial", size=22, weight="bold")
+        self.sub_font = ctk.CTkFont(family="Arial", size=13)
+        self.btn_font = ctk.CTkFont(family="Arial", size=14, weight="bold")
+        self.section_font = ctk.CTkFont(family="Arial", size=11, weight="bold")
+        self.card_heading_font = ctk.CTkFont(family="Arial", size=20, weight="bold")
+        self.step_num_font = ctk.CTkFont(family="Arial", size=12, weight="bold")
+        self.step_text_font = ctk.CTkFont(family="Arial", size=14)
+        self.status_val_font = ctk.CTkFont(family="Arial", size=18, weight="bold")
+        self.meta_font = ctk.CTkFont(family="Courier", size=12, weight="bold")
+        self.qr_err_font = ctk.CTkFont(family="Arial", size=14, weight="bold")
+
         self.setup_ui()
 
     def setup_ui(self):
-        header = ctk.CTkFrame(self, height=70, corner_radius=0, fg_color="#1f538d")
+        # --- High-Contrast Top Navigation Bar ---
+        header = ctk.CTkFrame(
+            self,
+            height=84,
+            corner_radius=0,
+            fg_color=self.HEADER_BG,
+        )
         header.pack(fill="x", side="top")
         header.pack_propagate(False)
 
-        ctk.CTkLabel(
-            header,
-            text="Sync Inventory to Mobile App",
-            font=("Arial", 24, "bold"),
-            text_color="white",
-        ).pack(side="left", padx=20, pady=15)
+        ctk.CTkFrame(
+            self,
+            height=2,
+            corner_radius=0,
+            fg_color=self.HEADER_BORDER,
+        ).pack(fill="x", side="top")
 
+        # Left: Back button (stops BLE session before returning home)
         ctk.CTkButton(
             header,
-            text="Cancel / Back",
-            width=140,
-            fg_color="#c0392b",
-            hover_color="#e74c3c",
+            text="← Back",
+            width=102,
+            height=44,
+            corner_radius=10,
+            font=self.btn_font,
+            fg_color="#F1F5F9",
+            hover_color="#E2E8F0",
+            text_color=self.TEXT_PRIMARY,
+            border_width=1,
+            border_color="#94A3B8",
             command=self.on_cancel,
-        ).pack(side="right", padx=15, pady=15)
+        ).pack(side="left", padx=(20, 16), pady=20)
 
-        card = ctk.CTkFrame(self, fg_color="white", corner_radius=15)
-        card.pack(expand=True, fill="both", padx=40, pady=25)
+        # Left: Accent bar + Title & subtitle
+        title_box = ctk.CTkFrame(header, fg_color="transparent")
+        title_box.pack(side="left", fill="y", pady=16)
 
-        left_panel = ctk.CTkFrame(card, fg_color="transparent")
-        left_panel.pack(side="left", padx=(45, 25), pady=25)
+        ctk.CTkFrame(
+            title_box,
+            width=4,
+            corner_radius=2,
+            fg_color=self.BRAND_TEAL,
+        ).pack(side="left", fill="y", padx=(0, 12), pady=2)
 
+        text_col = ctk.CTkFrame(title_box, fg_color="transparent")
+        text_col.pack(side="left", fill="y")
+
+        ctk.CTkLabel(
+            text_col,
+            text="Sync to Mobile App",
+            font=self.title_font,
+            text_color=self.TEXT_PRIMARY,
+            anchor="w",
+        ).pack(anchor="w")
+
+        ctk.CTkLabel(
+            text_col,
+            text="Bluetooth inventory transfer via QR pairing",
+            font=self.sub_font,
+            text_color=self.TEXT_MUTED,
+            anchor="w",
+        ).pack(anchor="w", pady=(2, 0))
+
+        # --- Main Two-Column Body ---
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(expand=True, fill="both", padx=20, pady=16)
+
+        # Left Card: QR Pairing Code
+        qr_card = ctk.CTkFrame(
+            body,
+            fg_color=self.SURFACE_BG,
+            corner_radius=14,
+            border_width=1,
+            border_color=self.CARD_BORDER,
+        )
+        qr_card.pack(side="left", fill="y", padx=(0, 16))
+
+        qr_inner = ctk.CTkFrame(qr_card, fg_color="transparent")
+        qr_inner.pack(expand=True, padx=22, pady=18)
+
+        ctk.CTkLabel(
+            qr_inner,
+            text="PAIRING QR CODE",
+            font=self.section_font,
+            text_color=self.TEXT_MUTED,
+        ).pack(pady=(0, 10))
+
+        # Keep pure white surface and fixed 336x336 size for sharp quiet-zone scanning
         self.qr_container = ctk.CTkFrame(
-            left_panel,
+            qr_inner,
             width=336,
             height=336,
-            fg_color="white",
+            fg_color="#FFFFFF",
             corner_radius=12,
             border_width=2,
-            border_color="#dce4ee",
+            border_color=self.CARD_BORDER,
         )
         self.qr_container.pack()
         self.qr_container.pack_propagate(False)
 
-        right_panel = ctk.CTkFrame(card, fg_color="transparent")
-        right_panel.pack(side="left", expand=True, fill="both", padx=(15, 40), pady=40)
-
         ctk.CTkLabel(
-            right_panel,
-            text="Scan with Goat Companion App",
-            font=("Arial", 24, "bold"),
-            text_color="#1f538d",
-            anchor="w",
-        ).pack(fill="x", pady=(10, 12))
+            qr_inner,
+            text="Point phone camera at code to pair",
+            font=self.sub_font,
+            text_color=self.TEXT_MUTED,
+        ).pack(pady=(10, 0))
 
-        ctk.CTkLabel(
-            right_panel,
-            text=(
-                "1. Open the Goat Companion app on your phone.\n"
-                "2. Tap 'Sync from Terminal' and scan this QR code.\n"
-                "3. Keep your phone near the kiosk until transfer completes."
-            ),
-            font=("Arial", 16),
-            text_color="#495057",
-            justify="left",
-            anchor="w",
-        ).pack(fill="x", pady=(0, 25))
-
-        self.status_box = ctk.CTkFrame(
-            right_panel,
-            height=90,
-            corner_radius=12,
-            fg_color="#EFF6FF",
-            border_width=2,
-            border_color="#93C5FD",
+        # Right Card: Instructions, Connection Status & Adapter Details
+        info_card = ctk.CTkFrame(
+            body,
+            fg_color=self.SURFACE_BG,
+            corner_radius=14,
+            border_width=1,
+            border_color=self.CARD_BORDER,
         )
-        self.status_box.pack(fill="x", pady=10)
+        info_card.pack(side="left", expand=True, fill="both")
+
+        info_inner = ctk.CTkFrame(info_card, fg_color="transparent")
+        info_inner.pack(expand=True, fill="both", padx=24, pady=20)
+
+        ctk.CTkLabel(
+            info_inner,
+            text="Scan with Goat Companion App",
+            font=self.card_heading_font,
+            text_color=self.TEXT_PRIMARY,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 14))
+
+        # Numbered Steps
+        steps = [
+            "Open the Goat Companion app on your phone.",
+            "Tap 'Sync from Terminal' and scan this QR code.",
+            "Keep your phone near the kiosk until transfer completes.",
+        ]
+        for idx, text in enumerate(steps, start=1):
+            row = ctk.CTkFrame(info_inner, fg_color="transparent")
+            row.pack(fill="x", pady=6)
+
+            badge = ctk.CTkFrame(
+                row,
+                width=28,
+                height=28,
+                corner_radius=14,
+                fg_color=self.BRAND_TEAL_SOFT,
+                border_width=1,
+                border_color=self.BRAND_TEAL_BORDER,
+            )
+            badge.pack(side="left", padx=(0, 12))
+            badge.pack_propagate(False)
+
+            ctk.CTkLabel(
+                badge,
+                text=str(idx),
+                font=self.step_num_font,
+                text_color=self.BRAND_TEAL_HOVER,
+            ).pack(expand=True)
+
+            ctk.CTkLabel(
+                row,
+                text=text,
+                font=self.step_text_font,
+                text_color=self.TEXT_SECONDARY,
+                anchor="w",
+                justify="left",
+                wraplength=460,
+            ).pack(side="left", fill="x", expand=True)
+
+        # Connection Status Readout Banner
+        self.status_box = ctk.CTkFrame(
+            info_inner,
+            height=100,
+            corner_radius=12,
+            fg_color=self.BRAND_TEAL_SOFT,
+            border_width=2,
+            border_color=self.BRAND_TEAL_BORDER,
+        )
+        self.status_box.pack(fill="x", pady=(20, 16))
         self.status_box.pack_propagate(False)
+
+        self.status_hdr_lbl = ctk.CTkLabel(
+            self.status_box,
+            text="CONNECTION STATUS",
+            font=self.section_font,
+            text_color=self.BRAND_TEAL,
+        )
+        self.status_hdr_lbl.pack(pady=(14, 0))
 
         self.status_label = ctk.CTkLabel(
             self.status_box,
             text="Starting Bluetooth...",
-            font=("Arial", 20, "bold"),
-            text_color="#1D4ED8",
+            font=self.status_val_font,
+            text_color=self.BRAND_TEAL_HOVER,
+            justify="center",
+            wraplength=480,
         )
-        self.status_label.pack(expand=True, padx=15)
+        self.status_label.pack(expand=True, padx=16, pady=(0, 10))
+
+        # Device / Adapter Metadata Footer Box
+        meta_box = ctk.CTkFrame(
+            info_inner,
+            height=64,
+            corner_radius=10,
+            fg_color=self.SUBTLE_BG,
+            border_width=1,
+            border_color=self.CARD_BORDER,
+        )
+        meta_box.pack(side="bottom", fill="x")
+        meta_box.pack_propagate(False)
+
+        ctk.CTkLabel(
+            meta_box,
+            text="BLUETOOTH ADAPTER",
+            font=self.section_font,
+            text_color=self.TEXT_MUTED,
+            anchor="w",
+        ).pack(fill="x", padx=14, pady=(10, 2))
 
         self.meta_label = ctk.CTkLabel(
-            right_panel,
-            text="",
-            font=("Arial", 13),
-            text_color="#6c757d",
+            meta_box,
+            text="Initializing adapter...",
+            font=self.meta_font,
+            text_color=self.TEXT_PRIMARY,
             anchor="w",
+            wraplength=490,
         )
-        self.meta_label.pack(fill="x", pady=(15, 0))
+        self.meta_label.pack(fill="x", padx=14)
 
     def _set_qr_widget(self, ctk_img=None, fallback_text=""):
         if self.qr_label is not None:
@@ -122,8 +295,9 @@ class SyncQrScreen(ctk.CTkFrame):
             self.qr_label = ctk.CTkLabel(
                 self.qr_container,
                 text=fallback_text,
-                font=("Arial", 15, "bold"),
-                text_color="#c0392b",
+                font=self.qr_err_font,
+                text_color=self.ERROR_TEXT,
+                justify="center",
                 wraplength=280,
             )
         self.qr_label.pack(expand=True, fill="both", padx=8, pady=8)
@@ -167,6 +341,7 @@ class SyncQrScreen(ctk.CTkFrame):
         self._drain_queue()
         self._start_ui_poll()
         self._set_status_style("Starting Bluetooth service...", state="waiting")
+        self.meta_label.configure(text="Initializing adapter...")
 
         qr_payload = self.controller.ble_server.start_sync_session(
             status_callback=self._on_ble_status,
@@ -174,7 +349,10 @@ class SyncQrScreen(ctk.CTkFrame):
         )
 
         if not qr_payload:
-            err = self.controller.ble_server.last_error or "Bluetooth adapter unavailable."
+            err = (
+                self.controller.ble_server.last_error
+                or "Bluetooth adapter unavailable."
+            )
             self._set_qr_widget(fallback_text=f"BLE Unavailable\n\n{err}")
             self._set_status_style("Bluetooth Error", state="error")
             self.meta_label.configure(text="Check BlueZ service and permissions.")
@@ -186,7 +364,7 @@ class SyncQrScreen(ctk.CTkFrame):
         ctk_img = ctk.CTkImage(light_image=pil_img, size=pil_img.size)
         self._set_qr_widget(ctk_img=ctk_img)
         self.meta_label.configure(
-            text=f"Adapter MAC: {qr_payload['mac']}   |   Device: {qr_payload['deviceId']}"
+            text=f"MAC: {qr_payload['mac']}   |   Device: {qr_payload['deviceId']}"
         )
 
     def on_hide(self):
@@ -220,14 +398,23 @@ class SyncQrScreen(ctk.CTkFrame):
     def _set_status_style(self, text, state="waiting"):
         self.status_label.configure(text=text)
         if state == "success":
-            self.status_box.configure(fg_color="#F0FDF4", border_color="#48BB78")
-            self.status_label.configure(text_color=THEME_GREEN)
+            self.status_box.configure(
+                fg_color=self.SUCCESS_BG, border_color=self.SUCCESS_BORDER
+            )
+            self.status_hdr_lbl.configure(text_color=self.SUCCESS_LABEL)
+            self.status_label.configure(text_color=self.SUCCESS_TEXT)
         elif state == "error":
-            self.status_box.configure(fg_color="#FEF2F2", border_color="#F87171")
-            self.status_label.configure(text_color="#C0392B")
+            self.status_box.configure(
+                fg_color=self.ERROR_BG, border_color=self.ERROR_BORDER
+            )
+            self.status_hdr_lbl.configure(text_color=self.ERROR_TEXT)
+            self.status_label.configure(text_color=self.ERROR_TEXT)
         else:
-            self.status_box.configure(fg_color="#EFF6FF", border_color="#93C5FD")
-            self.status_label.configure(text_color="#1D4ED8")
+            self.status_box.configure(
+                fg_color=self.BRAND_TEAL_SOFT, border_color=self.BRAND_TEAL_BORDER
+            )
+            self.status_hdr_lbl.configure(text_color=self.BRAND_TEAL)
+            self.status_label.configure(text_color=self.BRAND_TEAL_HOVER)
 
     def on_cancel(self):
         self.on_hide()

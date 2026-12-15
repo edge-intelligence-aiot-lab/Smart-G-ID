@@ -2,101 +2,190 @@
 import os
 import json
 import customtkinter as ctk
-from PIL import Image
-from config import BG_LIGHT
+from PIL import Image, ImageOps
 
 
 class LandingScreen(ctk.CTkFrame):
+    # Modern High-Contrast Agri-Tech Palette
+    CANVAS_BG = "#F1F5F9"
+    HEADER_BG = "#FFFFFF"
+    HEADER_BORDER = "#CBD5E1"
+    SURFACE_BG = "#FFFFFF"
+    CARD_BORDER = "#E2E8F0"
+    TEXT_PRIMARY = "#0F172A"
+    TEXT_SECONDARY = "#334155"
+    TEXT_MUTED = "#64748B"
+
+    BRAND_TEAL = "#0D9488"
+    BRAND_TEAL_HOVER = "#0F766E"
+    BRAND_TEAL_SOFT = "#F0FDFA"
+    BRAND_TEAL_BORDER = "#99F6E4"
+
+    WEIGHT_BG = "#ECFDF5"
+    WEIGHT_BORDER = "#A7F3D0"
+    WEIGHT_LABEL = "#059669"
+    WEIGHT_VALUE = "#065F46"
+
+    # 4-Column Grid Sizing (4 * (228 + 12) = 960px)
+    GRID_COLUMNS = 4
+    CARD_WIDTH = 228
+    CARD_HEIGHT = 276
+    IMG_WIDTH = CARD_WIDTH - 20
+    IMG_HEIGHT = 118
+
     def __init__(self, parent, controller):
-        super().__init__(parent, fg_color=BG_LIGHT)
+        super().__init__(parent, fg_color=self.CANVAS_BG)
         self.controller = controller
 
-        self.title_font = ctk.CTkFont(family="Arial", size=20, weight="bold")
-        self.account_font = ctk.CTkFont(family="Arial", size=12)
-        self.card_font = ctk.CTkFont(family="Arial", size=18, weight="bold")
-        self.sub_font = ctk.CTkFont(family="Arial", size=14)
-        self.add_font = ctk.CTkFont(family="Arial", size=56, weight="bold")
-        self.btn_font = ctk.CTkFont(family="Arial", size=13, weight="bold")
+        # Typography
+        self.title_font = ctk.CTkFont(family="Arial", size=22, weight="bold")
+        self.status_font = ctk.CTkFont(family="Arial", size=12, weight="bold")
+        self.account_font = ctk.CTkFont(family="Arial", size=13)
+        self.btn_font = ctk.CTkFont(family="Arial", size=14, weight="bold")
+
+        self.card_title_font = ctk.CTkFont(family="Arial", size=15, weight="bold")
+        self.card_sub_font = ctk.CTkFont(family="Arial", size=11)
+        self.rfid_font = ctk.CTkFont(family="Courier", size=10, weight="bold")
+        self.weight_lbl_font = ctk.CTkFont(family="Arial", size=10, weight="bold")
+        self.weight_val_font = ctk.CTkFont(family="Arial", size=14, weight="bold")
+        self.add_icon_font = ctk.CTkFont(family="Arial", size=26, weight="bold")
 
         self.start_y = 0
-        self.is_dragging = False  # Track if user is scrolling or tapping
+        self.is_dragging = False
+        self._all_goats = []
 
         self.setup_ui()
 
     def setup_ui(self):
-        header = ctk.CTkFrame(self, height=74, corner_radius=0, fg_color="#1f538d")
+        # --- High-Contrast Top Navigation Bar ---
+        header = ctk.CTkFrame(
+            self,
+            height=84,
+            corner_radius=0,
+            fg_color=self.HEADER_BG,
+        )
         header.pack(fill="x", side="top")
         header.pack_propagate(False)
 
-        # --- Right-side action buttons (sized cleanly for 1024px width) ---
+        # Crisp bottom divider line under header
+        ctk.CTkFrame(
+            self,
+            height=2,
+            corner_radius=0,
+            fg_color=self.HEADER_BORDER,
+        ).pack(fill="x", side="top")
+
+        # Right-side action controls (ordered right-to-left)
         ctk.CTkButton(
             header,
             text="Exit",
-            width=74,
-            height=40,
+            width=76,
+            height=44,
+            corner_radius=10,
             font=self.btn_font,
-            fg_color="#c0392b",
-            hover_color="#e74c3c",
+            fg_color="#FEE2E2",
+            hover_color="#FECACA",
+            text_color="#B91C1C",
+            border_width=1,
+            border_color="#EF4444",
             command=self.controller.exit_kiosk,
-        ).pack(side="right", padx=(0, 14), pady=17)
+        ).pack(side="right", padx=(0, 18), pady=20)
 
         ctk.CTkButton(
             header,
             text="Logout",
-            width=86,
-            height=40,
+            width=92,
+            height=44,
+            corner_radius=10,
             font=self.btn_font,
-            fg_color="#475569",
-            hover_color="#64748b",
+            fg_color="#F1F5F9",
+            hover_color="#E2E8F0",
+            text_color=self.TEXT_PRIMARY,
+            border_width=1,
+            border_color="#94A3B8",
             command=self.controller.logout,
-        ).pack(side="right", padx=(0, 8), pady=17)
+        ).pack(side="right", padx=(0, 10), pady=20)
 
         ctk.CTkButton(
             header,
             text="Calibrate",
-            width=100,
-            height=40,
+            width=106,
+            height=44,
+            corner_radius=10,
             font=self.btn_font,
-            fg_color="#d97706",
-            hover_color="#f59e0b",
+            fg_color="#FEF3C7",
+            hover_color="#FDE68A",
+            text_color="#92400E",
+            border_width=1,
+            border_color="#F59E0B",
             command=lambda: self.controller.show_frame("CalibrationScreen"),
-        ).pack(side="right", padx=(0, 8), pady=17)
+        ).pack(side="right", padx=(0, 10), pady=20)
 
         ctk.CTkButton(
             header,
             text="Sync Mobile",
-            width=114,
-            height=40,
+            width=132,
+            height=44,
+            corner_radius=10,
             font=self.btn_font,
-            fg_color="#16a34a",
-            hover_color="#22c55e",
+            fg_color=self.BRAND_TEAL,
+            hover_color=self.BRAND_TEAL_HOVER,
+            text_color="#FFFFFF",
             command=lambda: self.controller.show_frame("SyncQrScreen"),
-        ).pack(side="right", padx=(0, 8), pady=17)
+        ).pack(side="right", padx=(0, 10), pady=20)
 
-        # --- Left-side title + active account status ---
+        # Left-side title & status
         title_box = ctk.CTkFrame(header, fg_color="transparent")
-        title_box.pack(side="left", fill="y", padx=(18, 10), pady=10)
+        title_box.pack(side="left", fill="y", padx=(20, 10), pady=16)
+
+        accent_bar = ctk.CTkFrame(
+            title_box,
+            width=4,
+            corner_radius=2,
+            fg_color=self.BRAND_TEAL,
+        )
+        accent_bar.pack(side="left", fill="y", padx=(0, 12), pady=2)
+
+        text_col = ctk.CTkFrame(title_box, fg_color="transparent")
+        text_col.pack(side="left", fill="y")
 
         ctk.CTkLabel(
-            title_box,
-            text="Goat Profiling System",
+            text_col,
+            text="Smart G-ID",
             font=self.title_font,
-            text_color="white",
+            text_color=self.TEXT_PRIMARY,
             anchor="w",
         ).pack(anchor="w")
 
-        self.account_label = ctk.CTkLabel(
-            title_box,
-            text="Waiting for RFID...",
-            font=self.account_font,
-            text_color="#dbeafe",
-            anchor="w",
-        )
-        self.account_label.pack(anchor="w")
+        status_row = ctk.CTkFrame(text_col, fg_color="transparent")
+        status_row.pack(anchor="w", pady=(2, 0))
 
-        # --- Scrollable goat card grid ---
+        self.rfid_dot = ctk.CTkLabel(
+            status_row,
+            text="RFID Ready",
+            font=self.status_font,
+            text_color="#15803D",
+        )
+        self.rfid_dot.pack(side="left")
+
+        ctk.CTkLabel(
+            status_row,
+            text="  |  ",
+            font=self.account_font,
+            text_color="#CBD5E1",
+        ).pack(side="left")
+
+        self.account_label = ctk.CTkLabel(
+            status_row,
+            text="Tap tag to weigh or register",
+            font=self.account_font,
+            text_color=self.TEXT_MUTED,
+        )
+        self.account_label.pack(side="left")
+
+        # --- Scrollable 4-Column Goat Card Grid ---
         self.scroll_frame = ctk.CTkScrollableFrame(self, fg_color="transparent")
-        self.scroll_frame.pack(fill="both", expand=True, padx=40, pady=20)
+        self.scroll_frame.pack(fill="both", expand=True, padx=20, pady=(14, 16))
         self.scroll_frame._scrollbar.grid_forget()
 
         self.enable_touch_scroll(self.scroll_frame)
@@ -105,9 +194,8 @@ class LandingScreen(ctk.CTkFrame):
 
     def on_show(self):
         self.update_account_badge()
-        for widget in self.scroll_frame.winfo_children():
-            widget.destroy()
-        self.populate_grid()
+        self._all_goats = self._load_goats_from_disk()
+        self._render_grid()
         self.scroll_frame._parent_canvas.yview_moveto(0)
 
     def update_account_badge(self):
@@ -124,21 +212,15 @@ class LandingScreen(ctk.CTkFrame):
             display_name = account
 
         display_name = str(display_name).strip()
-        if len(display_name) > 28:
-            display_name = display_name[:25] + "..."
+        if len(display_name) > 24:
+            display_name = display_name[:21] + "..."
 
         if display_name:
-            self.account_label.configure(
-                text=f"Account: {display_name}  •  Waiting for RFID..."
-            )
+            self.account_label.configure(text=f"{display_name}  |  Tap tag")
         else:
-            self.account_label.configure(text="Waiting for RFID...")
+            self.account_label.configure(text="Tap tag to weigh or register")
 
-    def populate_grid(self):
-        columns = 3
-        self.scroll_frame.grid_columnconfigure((0, 1, 2), weight=1)
-        self.create_add_card(self.scroll_frame, 0, 0)
-
+    def _load_goats_from_disk(self):
         goats = []
         if os.path.exists(self.controller.db_path):
             for folder in sorted(os.listdir(self.controller.db_path), reverse=True):
@@ -156,8 +238,19 @@ class LandingScreen(ctk.CTkFrame):
                         goats.append(goat_data)
                     except Exception as e:
                         print(f"Skipping unreadable profile {profile_path}: {e}")
+        return goats
 
-        for i, goat in enumerate(goats, start=1):
+    def _render_grid(self):
+        for widget in self.scroll_frame.winfo_children():
+            widget.destroy()
+
+        columns = self.GRID_COLUMNS
+        self.scroll_frame.grid_columnconfigure(
+            tuple(range(columns)), weight=1, uniform="grid_col"
+        )
+        self.create_add_card(self.scroll_frame, 0, 0)
+
+        for i, goat in enumerate(self._all_goats, start=1):
             row = i // columns
             col = i % columns
             self.create_goat_card(self.scroll_frame, goat, row, col)
@@ -168,77 +261,143 @@ class LandingScreen(ctk.CTkFrame):
             return "0.0 kg"
         return text if text.lower().endswith("kg") else f"{text} kg"
 
+    def _find_card_image_path(self, folder_path, rfid):
+        if not folder_path or not os.path.exists(folder_path):
+            return None
+
+        # Prefer the front-facing photo when available
+        preferred = os.path.join(folder_path, f"{rfid}_Face.jpg")
+        if os.path.exists(preferred):
+            return preferred
+
+        for file in sorted(os.listdir(folder_path)):
+            if file.lower().endswith((".png", ".jpg", ".jpeg")):
+                return os.path.join(folder_path, file)
+        return None
+
     def create_goat_card(self, parent, goat, row, col):
         card = ctk.CTkFrame(
             parent,
-            width=290,
-            height=290,
-            corner_radius=15,
-            fg_color="white",
+            width=self.CARD_WIDTH,
+            height=self.CARD_HEIGHT,
+            corner_radius=14,
+            fg_color=self.SURFACE_BG,
             border_width=1,
-            border_color="#dce4ee",
+            border_color=self.CARD_BORDER,
         )
-        card.grid(row=row, column=col, padx=10, pady=15)
-        card.grid_propagate(False)
+        card.grid(row=row, column=col, padx=6, pady=8)
+        card.pack_propagate(False)
 
-        img_box = ctk.CTkFrame(card, height=130, corner_radius=10, fg_color="#e9ecef")
-        img_box.pack(fill="x", padx=20, pady=(20, 10))
+        # Photo container
+        img_box = ctk.CTkFrame(
+            card,
+            height=self.IMG_HEIGHT,
+            corner_radius=10,
+            fg_color="#E2E8F0",
+        )
+        img_box.pack(fill="x", padx=10, pady=(10, 8))
         img_box.pack_propagate(False)
 
-        folder_path = goat.get("folder_path", "")
+        rfid = str(goat.get("id", "Unknown")).strip()
+        img_path = self._find_card_image_path(goat.get("folder_path", ""), rfid)
         image_loaded = False
 
-        if os.path.exists(folder_path):
-            for file in sorted(os.listdir(folder_path)):
-                if file.lower().endswith((".png", ".jpg", ".jpeg")):
-                    img_path = os.path.join(folder_path, file)
-                    try:
-                        with Image.open(img_path) as img:
-                            pil_img = img.copy()
-                        ctk_img = ctk.CTkImage(light_image=pil_img, size=(250, 130))
+        if img_path:
+            try:
+                resample = getattr(Image, "Resampling", Image).LANCZOS
+                with Image.open(img_path) as img:
+                    fitted = ImageOps.fit(
+                        img.convert("RGB"),
+                        (self.IMG_WIDTH, self.IMG_HEIGHT),
+                        method=resample,
+                    )
+                ctk_img = ctk.CTkImage(
+                    light_image=fitted,
+                    size=(self.IMG_WIDTH, self.IMG_HEIGHT),
+                )
 
-                        img_lbl = ctk.CTkLabel(img_box, image=ctk_img, text="")
-                        img_lbl.image = ctk_img
-                        img_lbl.pack(expand=True, fill="both")
-                        image_loaded = True
-                        break
-                    except Exception as e:
-                        print(f"Failed to load image: {e}")
+                img_lbl = ctk.CTkLabel(img_box, image=ctk_img, text="")
+                img_lbl.image = ctk_img
+                img_lbl.pack(expand=True, fill="both")
+                image_loaded = True
+            except Exception as e:
+                print(f"Failed to load image: {e}")
 
         if not image_loaded:
             ctk.CTkLabel(
                 img_box,
-                text="[ No Image Found ]",
-                font=self.sub_font,
-                text_color="gray",
+                text="No Photo Available",
+                font=self.card_sub_font,
+                text_color=self.TEXT_MUTED,
             ).pack(expand=True)
 
-        display_title = goat.get("name") or goat.get("breed") or "Unknown"
-        ctk.CTkLabel(
-            card, text=display_title, font=self.card_font, text_color="#212529"
-        ).pack(pady=(5, 0))
+        # Name + Breed / Sex subtitle
+        display_title = goat.get("name") or goat.get("breed") or "Unnamed Goat"
         ctk.CTkLabel(
             card,
-            text=f"RFID: {goat.get('id', 'Unknown')}",
-            font=self.sub_font,
-            text_color="#6c757d",
-        ).pack(pady=(0, 10))
+            text=display_title,
+            font=self.card_title_font,
+            text_color=self.TEXT_PRIMARY,
+            anchor="w",
+        ).pack(fill="x", padx=12)
 
-        weight_box = ctk.CTkFrame(card, height=50, corner_radius=8, fg_color="#F0FDF4")
-        weight_box.pack(fill="x", padx=20, pady=(0, 15))
+        breed = str(goat.get("breed") or "Unknown Breed").strip()
+        sex = str(goat.get("gender") or goat.get("sex") or "").strip()
+        meta_line = f"{breed}  •  {sex}" if sex and sex.lower() != "unknown" else breed
+
+        ctk.CTkLabel(
+            card,
+            text=meta_line,
+            font=self.card_sub_font,
+            text_color=self.TEXT_SECONDARY,
+            anchor="w",
+        ).pack(fill="x", padx=12, pady=(1, 5))
+
+        # Compact RFID chip row
+        rfid_pill = ctk.CTkFrame(
+            card,
+            height=22,
+            corner_radius=6,
+            fg_color="#F8FAFC",
+            border_width=1,
+            border_color=self.CARD_BORDER,
+        )
+        rfid_pill.pack(fill="x", padx=12, pady=(0, 8))
+        rfid_pill.pack_propagate(False)
+
+        ctk.CTkLabel(
+            rfid_pill,
+            text=f"RFID  {rfid}",
+            font=self.rfid_font,
+            text_color=self.TEXT_MUTED,
+            anchor="w",
+        ).pack(side="left", padx=8)
+
+        # Weight footer badge
+        weight_box = ctk.CTkFrame(
+            card,
+            height=38,
+            corner_radius=10,
+            fg_color=self.WEIGHT_BG,
+            border_width=1,
+            border_color=self.WEIGHT_BORDER,
+        )
+        weight_box.pack(fill="x", padx=10, pady=(0, 10))
         weight_box.pack_propagate(False)
+
         ctk.CTkLabel(
             weight_box,
-            text="WEIGHT:",
-            font=ctk.CTkFont(family="Arial", size=11, weight="bold"),
-            text_color="#48BB78",
-        ).pack(side="left", padx=15)
+            text="WEIGHT",
+            font=self.weight_lbl_font,
+            text_color=self.WEIGHT_LABEL,
+        ).pack(side="left", padx=10)
+
         ctk.CTkLabel(
             weight_box,
             text=self._format_weight(goat.get("weight")),
-            font=ctk.CTkFont(family="Arial", size=18, weight="bold"),
-            text_color="#2F855A",
-        ).pack(side="right", padx=15)
+            font=self.weight_val_font,
+            text_color=self.WEIGHT_VALUE,
+        ).pack(side="right", padx=10)
 
         # Bind touch-scroll first, then tap-to-open so dragging on a card works smoothly
         self.enable_touch_scroll(card)
@@ -247,32 +406,65 @@ class LandingScreen(ctk.CTkFrame):
     def create_add_card(self, parent, row, col):
         card = ctk.CTkFrame(
             parent,
-            width=290,
-            height=290,
-            corner_radius=15,
-            fg_color="#e3f2fd",
+            width=self.CARD_WIDTH,
+            height=self.CARD_HEIGHT,
+            corner_radius=14,
+            fg_color=self.BRAND_TEAL_SOFT,
             border_width=2,
-            border_color="#90caf9",
+            border_color=self.BRAND_TEAL_BORDER,
         )
-        card.grid(row=row, column=col, padx=10, pady=15)
-        card.grid_propagate(False)
-        btn = ctk.CTkButton(
-            card,
+        card.grid(row=row, column=col, padx=6, pady=8)
+        card.pack_propagate(False)
+
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(expand=True, fill="x", padx=14)
+
+        icon_circle = ctk.CTkButton(
+            inner,
             text="+",
-            font=self.add_font,
-            fg_color="transparent",
-            text_color="#1976d2",
-            hover_color="#bbdefb",
+            width=58,
+            height=58,
+            corner_radius=29,
+            font=self.add_icon_font,
+            fg_color=self.BRAND_TEAL,
+            hover_color=self.BRAND_TEAL_HOVER,
+            text_color="#FFFFFF",
             command=lambda: self.controller.show_frame("PreparationScreen"),
         )
-        btn.pack(expand=True, fill="both", padx=15, pady=(15, 0))
+        icon_circle.pack(pady=(0, 14))
+
         ctk.CTkLabel(
-            card,
-            text="Add New Goat\n(Or Tap RFID)",
-            font=self.card_font,
-            text_color="#1976d2",
-        ).pack(pady=(0, 25))
+            inner,
+            text="Register New Goat",
+            font=self.card_title_font,
+            text_color=self.TEXT_PRIMARY,
+        ).pack()
+
+        ctk.CTkLabel(
+            inner,
+            text="Tap an unregistered RFID tag\nor press here to begin",
+            font=self.card_sub_font,
+            text_color=self.TEXT_SECONDARY,
+            justify="center",
+            wraplength=self.CARD_WIDTH - 28,
+        ).pack(pady=(6, 0))
+
         self.enable_touch_scroll(card)
+        self._bind_add_card_tap(card)
+
+    def _bind_add_card_tap(self, widget):
+        widget.bind(
+            "<ButtonRelease-1>",
+            lambda event: (
+                self.controller.show_frame("PreparationScreen")
+                if not self.is_dragging
+                else None
+            ),
+            add="+",
+        )
+        for child in widget.winfo_children():
+            if not isinstance(child, ctk.CTkButton):
+                self._bind_add_card_tap(child)
 
     def make_card_clickable(self, widget, goat_data):
         # Use add="+" so touch-scroll release handlers are preserved
@@ -285,7 +477,6 @@ class LandingScreen(ctk.CTkFrame):
             self.make_card_clickable(child, goat_data)
 
     def on_card_clicked(self, goat_data):
-        # Only open if the user tapped, not dragged
         if not self.is_dragging:
             self.controller.frames["DetailScreen"].load_goat_data(goat_data)
             self.controller.show_frame("DetailScreen")
@@ -303,7 +494,7 @@ class LandingScreen(ctk.CTkFrame):
 
     def on_touch_drag(self, event):
         delta_y = self.start_y - event.y_root
-        if abs(delta_y) > 10:  # Threshold for considering it a drag vs a tap
+        if abs(delta_y) > 10:
             canvas = self.scroll_frame._parent_canvas
             top, bottom = canvas.yview()
 
@@ -311,7 +502,6 @@ class LandingScreen(ctk.CTkFrame):
             if top <= 0.0 and bottom >= 1.0:
                 return
 
-            # Prevent scrolling past the top or bottom bounds
             if delta_y < 0 and top <= 0.0:
                 return
             if delta_y > 0 and bottom >= 1.0:
@@ -322,5 +512,4 @@ class LandingScreen(ctk.CTkFrame):
             self.start_y = event.y_root
 
     def on_touch_release(self, event):
-        # Reset drag state shortly after release
         self.after(100, lambda: setattr(self, "is_dragging", False))
