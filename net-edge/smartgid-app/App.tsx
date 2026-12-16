@@ -37,6 +37,51 @@ import {
 } from './src/services/goatInventory';
 import { GoatProfile } from './src/types/goat';
 
+// Shared High-Contrast Agri-Tech Palette (matches End-Edge kiosk screens)
+const COLORS = {
+  canvasBg: '#F1F5F9',
+  headerBg: '#FFFFFF',
+  headerBorder: '#CBD5E1',
+  surfaceBg: '#FFFFFF',
+  subtleBg: '#F8FAFC',
+  cardBorder: '#E2E8F0',
+  imagePlaceholderBg: '#E2E8F0',
+  buttonBorder: '#94A3B8',
+
+  textPrimary: '#0F172A',
+  textSecondary: '#334155',
+  textMuted: '#64748B',
+
+  brandTeal: '#0D9488',
+  brandTealHover: '#0F766E',
+  brandTealSoft: '#F0FDFA',
+  brandTealBorder: '#99F6E4',
+
+  weightBg: '#ECFDF5',
+  weightBorder: '#A7F3D0',
+  weightLabel: '#059669',
+  weightValue: '#065F46',
+
+  noticeBg: '#FFFBEB',
+  noticeBorder: '#F59E0B',
+  noticeLabel: '#B45309',
+  noticeText: '#78350F',
+
+  errorBg: '#FEE2E2',
+  errorBorder: '#EF4444',
+  errorLabel: '#DC2626',
+  errorText: '#B91C1C',
+} as const;
+
+const MONO_FONT = Platform.select({
+  ios: 'Menlo',
+  android: 'monospace',
+  default: 'monospace',
+});
+
+const TOP_PADDING =
+  Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) + 12 : 48;
+
 type GoatWithOptionalFields = GoatProfile & {
   images?: Record<string, string | null | undefined>;
   imageBase64?: string | null;
@@ -53,6 +98,12 @@ function formatSyncTimestamp(iso: string | null): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return 'Never';
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatWeight(rawWeight: unknown): string {
+  const text = String(rawWeight ?? '').trim();
+  if (!text) return '0.0 kg';
+  return text.toLowerCase().endsWith('kg') ? text : `${text} kg`;
 }
 
 async function uriOrBase64ToRawBase64(value?: string | null): Promise<string | null> {
@@ -362,16 +413,24 @@ function InventoryScreen() {
   };
 
   const renderGoatCard = ({ item }: { item: GoatProfile }) => {
-    const displayTitle = item.name || item.breed || 'Unknown';
+    const rich = item as GoatWithOptionalFields;
+    const displayTitle = item.name || item.breed || 'Unnamed Goat';
     const imageUri = resolveGoatImageUri(item);
     const isPending = item.syncStatus !== 'synced';
+    const rfidText = String(item.id || 'Unknown').trim();
+
+    const breed = String(item.breed || 'Unknown Breed').trim();
+    const sex = String(rich.gender ?? rich.sex ?? '').trim();
+    const metaLine =
+      sex && sex.toLowerCase() !== 'unknown' ? `${breed}  •  ${sex}` : breed;
 
     return (
       <TouchableOpacity
-        activeOpacity={0.85}
+        activeOpacity={0.82}
         style={styles.card}
         onPress={() => setSelectedGoat(item)}
       >
+        {/* Photo Container (matches LandingScreen card image box) */}
         <View style={styles.imgBox}>
           {imageUri ? (
             <Image
@@ -380,7 +439,7 @@ function InventoryScreen() {
               resizeMode="cover"
             />
           ) : (
-            <Text style={styles.noImageText}>[ No Image Found ]</Text>
+            <Text style={styles.noImageText}>No Photo Available</Text>
           )}
           <View
             style={[
@@ -388,22 +447,38 @@ function InventoryScreen() {
               isPending ? styles.cardSyncPending : styles.cardSyncDone,
             ]}
           >
-            <Text style={styles.cardSyncPillText}>
+            <Text
+              style={[
+                styles.cardSyncPillText,
+                isPending
+                  ? styles.cardSyncPillTextPending
+                  : styles.cardSyncPillTextDone,
+              ]}
+            >
               {isPending ? 'Pending' : 'Synced'}
             </Text>
           </View>
         </View>
 
+        {/* Left-Aligned Title & Breed/Sex Subtitle */}
         <Text style={styles.cardTitle} numberOfLines={1}>
           {displayTitle}
         </Text>
         <Text style={styles.cardSub} numberOfLines={1}>
-          RFID: {item.id || 'Unknown'}
+          {metaLine}
         </Text>
 
+        {/* Compact Monospace RFID Chip Row */}
+        <View style={styles.rfidPill}>
+          <Text style={styles.rfidPillText} numberOfLines={1}>
+            RFID  {rfidText}
+          </Text>
+        </View>
+
+        {/* Emerald Weight Footer Badge */}
         <View style={styles.weightBox}>
-          <Text style={styles.weightLabel}>WEIGHT:</Text>
-          <Text style={styles.weightValue}>{item.weight || '0.0 kg'}</Text>
+          <Text style={styles.weightLabel}>WEIGHT</Text>
+          <Text style={styles.weightValue}>{formatWeight(item.weight)}</Text>
         </View>
       </TouchableOpacity>
     );
@@ -411,46 +486,63 @@ function InventoryScreen() {
 
   return (
     <View style={styles.screen}>
-      <StatusBar barStyle="light-content" />
+      <StatusBar barStyle="dark-content" />
 
-      {/* Top Header Bar */}
+      {/* High-Contrast Top Navigation Bar (matches End-Edge LandingScreen) */}
       <View style={styles.header}>
-        <View style={styles.headerInfo}>
-          <Text style={styles.headerTitle} numberOfLines={1}>
-            Goat Profiling Inventory
-          </Text>
-          <Text style={styles.headerFarmer} numberOfLines={1}>
-            {session?.fullName || 'Verified Farmer'}
-            {session?.contactNumber ? ` • ${session.contactNumber}` : ''}
-          </Text>
-          <Text style={styles.headerSub}>
-            {goats.length} {goats.length === 1 ? 'goat' : 'goats'} listed
-          </Text>
+        <View style={styles.titleBlock}>
+          <View style={styles.accentBar} />
+          <View style={styles.headerInfo}>
+            <Text style={styles.headerTitle} numberOfLines={1}>
+              Smart G-ID
+            </Text>
+            <Text style={styles.headerSub} numberOfLines={1}>
+              <Text style={styles.headerFarmer}>
+                {session?.fullName || 'Verified Farmer'}
+              </Text>
+              {'  |  '}
+              {goats.length} {goats.length === 1 ? 'goat' : 'goats'}
+            </Text>
+          </View>
         </View>
 
         <TouchableOpacity
           style={styles.signOutButton}
           onPress={handleSignOutPress}
-          activeOpacity={0.8}
+          activeOpacity={0.75}
         >
-          <Text style={styles.signOutText}>Sign Out</Text>
+          <Text style={styles.signOutText}>Logout</Text>
         </TouchableOpacity>
       </View>
 
-      {/* Persistent Sync & Connectivity Status Bar (Requirement #4) */}
+      {/* Persistent Sync & Connectivity Status Bar */}
       <View style={styles.syncStatusBar}>
         <View style={styles.syncStatusLeft}>
           <View style={styles.syncBadgeRow}>
             <View
               style={[
-                styles.statusDot,
-                isOnline ? styles.dotOnline : styles.dotOffline,
+                styles.statusPill,
+                isOnline ? styles.statusPillOnline : styles.statusPillOffline,
               ]}
-            />
-            <Text style={styles.syncStateText}>
-              {isOnline ? 'Online' : 'Offline'}
-            </Text>
-            <Text style={styles.syncDivider}>•</Text>
+            >
+              <View
+                style={[
+                  styles.statusDot,
+                  isOnline ? styles.dotOnline : styles.dotOffline,
+                ]}
+              />
+              <Text
+                style={[
+                  styles.syncStateText,
+                  isOnline
+                    ? styles.syncStateTextOnline
+                    : styles.syncStateTextOffline,
+                ]}
+              >
+                {isOnline ? 'Online' : 'Offline'}
+              </Text>
+            </View>
+
             <Text
               style={[
                 styles.pendingText,
@@ -461,7 +553,7 @@ function InventoryScreen() {
             </Text>
           </View>
           <Text style={styles.lastSyncText}>
-            Last sync: {formatSyncTimestamp(lastSyncedAt)}
+            Last cloud sync: {formatSyncTimestamp(lastSyncedAt)}
           </Text>
         </View>
 
@@ -472,9 +564,10 @@ function InventoryScreen() {
           ]}
           disabled={isSyncingCloud}
           onPress={handleManualSyncNow}
+          activeOpacity={0.75}
         >
           {isSyncingCloud ? (
-            <ActivityIndicator size="small" color="#1f538d" />
+            <ActivityIndicator size="small" color={COLORS.brandTeal} />
           ) : (
             <Text style={styles.syncNowText}>Sync Now</Text>
           )}
@@ -491,6 +584,7 @@ function InventoryScreen() {
           <TouchableOpacity
             style={styles.reauthButton}
             onPress={handleReauthPress}
+            activeOpacity={0.8}
           >
             <Text style={styles.reauthButtonText}>Sign In</Text>
           </TouchableOpacity>
@@ -500,7 +594,7 @@ function InventoryScreen() {
       {/* Active BLE Transfer Banner */}
       {busyStatus && (
         <View style={styles.statusBanner}>
-          <ActivityIndicator size="small" color="#1f538d" />
+          <ActivityIndicator size="small" color={COLORS.brandTeal} />
           <Text style={styles.statusBannerText}>{busyStatus}</Text>
         </View>
       )}
@@ -509,7 +603,11 @@ function InventoryScreen() {
       {errorBanner && (
         <View style={styles.errorBanner}>
           <Text style={styles.errorBannerText}>{errorBanner}</Text>
-          <TouchableOpacity onPress={() => setErrorBanner(null)}>
+          <TouchableOpacity
+            style={styles.dismissBtn}
+            onPress={() => setErrorBanner(null)}
+            activeOpacity={0.75}
+          >
             <Text style={styles.dismissText}>Dismiss</Text>
           </TouchableOpacity>
         </View>
@@ -523,20 +621,28 @@ function InventoryScreen() {
         renderItem={renderGoatCard}
         columnWrapperStyle={styles.gridRow}
         contentContainerStyle={styles.gridContent}
+        showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
             onRefresh={handlePullRefresh}
-            colors={['#1f538d']}
+            colors={[COLORS.brandTeal]}
+            tintColor={COLORS.brandTeal}
           />
         }
         ListEmptyComponent={
           <View style={styles.emptyState}>
-            <Text style={styles.emptyTitle}>No Goats Listed Yet</Text>
-            <Text style={styles.emptyBody}>
-              Tap the button below to scan the Raspberry Pi 5 terminal QR code
-              and import goat profiles via Bluetooth.
-            </Text>
+            <View style={styles.emptyCard}>
+              <View style={styles.emptyBadge}>
+                <Text style={styles.emptyBadgeText}>BLE</Text>
+              </View>
+              <Text style={styles.emptyOverline}>LOCAL INVENTORY</Text>
+              <Text style={styles.emptyTitle}>No Goats Listed Yet</Text>
+              <Text style={styles.emptyBody}>
+                Tap the button below to scan the Raspberry Pi 5 kiosk QR code
+                and import goat profiles via Bluetooth.
+              </Text>
+            </View>
           </View>
         }
       />
@@ -550,9 +656,10 @@ function InventoryScreen() {
           ]}
           disabled={Boolean(busyStatus)}
           onPress={() => setScannerOpen(true)}
+          activeOpacity={0.8}
         >
           <Text style={styles.scanButtonText}>
-            Scan Edge QR & Sync Inventory
+            Scan Kiosk QR (Sync / Login)
           </Text>
         </TouchableOpacity>
       </View>
@@ -580,7 +687,7 @@ function AuthGate() {
     return (
       <View style={styles.splashScreen}>
         <StatusBar barStyle="dark-content" />
-        <ActivityIndicator size="large" color="#1f538d" />
+        <ActivityIndicator size="large" color={COLORS.brandTeal} />
         <Text style={styles.splashText}>Restoring farmer session...</Text>
       </View>
     );
@@ -606,13 +713,10 @@ export default function App() {
   );
 }
 
-const TOP_PADDING =
-  Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) + 12 : 48;
-
 const styles = StyleSheet.create({
   splashScreen: {
     flex: 1,
-    backgroundColor: '#f4f6f9',
+    backgroundColor: COLORS.canvasBg,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 12,
@@ -620,58 +724,75 @@ const styles = StyleSheet.create({
   splashText: {
     fontSize: 14,
     fontWeight: '600',
-    color: '#475569',
+    color: COLORS.textSecondary,
   },
   screen: {
     flex: 1,
-    backgroundColor: '#f4f6f9',
+    backgroundColor: COLORS.canvasBg,
   },
+
+  // --- High-Contrast Top Header Bar (matches LandingScreen) ---
   header: {
-    backgroundColor: '#1f538d',
+    backgroundColor: COLORS.headerBg,
     paddingTop: TOP_PADDING,
     paddingBottom: 14,
-    paddingHorizontal: 20,
+    paddingHorizontal: 18,
+    borderBottomWidth: 2,
+    borderBottomColor: COLORS.headerBorder,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 12,
   },
+  titleBlock: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'stretch',
+  },
+  accentBar: {
+    width: 4,
+    borderRadius: 2,
+    backgroundColor: COLORS.brandTeal,
+    marginRight: 12,
+    marginVertical: 2,
+  },
   headerInfo: {
     flex: 1,
+    justifyContent: 'center',
   },
   headerTitle: {
-    color: '#ffffff',
+    color: COLORS.textPrimary,
     fontSize: 20,
     fontWeight: '700',
   },
-  headerFarmer: {
-    color: '#eff6ff',
-    fontSize: 13,
-    fontWeight: '600',
+  headerSub: {
+    color: COLORS.textMuted,
+    fontSize: 12.5,
     marginTop: 2,
   },
-  headerSub: {
-    color: '#bfdbfe',
-    fontSize: 12,
-    marginTop: 2,
+  headerFarmer: {
+    color: COLORS.textSecondary,
+    fontWeight: '600',
   },
   signOutButton: {
-    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+    backgroundColor: COLORS.canvasBg,
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.35)',
+    borderColor: COLORS.buttonBorder,
     borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
   },
   signOutText: {
-    color: '#ffffff',
-    fontSize: 12.5,
+    color: COLORS.textPrimary,
+    fontSize: 13,
     fontWeight: '700',
   },
+
+  // --- Sync & Connectivity Strip ---
   syncStatusBar: {
-    backgroundColor: '#ffffff',
+    backgroundColor: COLORS.subtleBg,
     borderBottomWidth: 1,
-    borderBottomColor: '#dce4ee',
+    borderBottomColor: COLORS.cardBorder,
     paddingHorizontal: 16,
     paddingVertical: 10,
     flexDirection: 'row',
@@ -685,64 +806,85 @@ const styles = StyleSheet.create({
   syncBadgeRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 8,
+  },
+  statusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: 1,
+    gap: 5,
+  },
+  statusPillOnline: {
+    backgroundColor: COLORS.weightBg,
+    borderColor: COLORS.weightBorder,
+  },
+  statusPillOffline: {
+    backgroundColor: COLORS.noticeBg,
+    borderColor: COLORS.noticeBorder,
   },
   statusDot: {
-    width: 8,
-    height: 8,
+    width: 7,
+    height: 7,
     borderRadius: 4,
   },
   dotOnline: {
-    backgroundColor: '#16a34a',
+    backgroundColor: COLORS.weightLabel,
   },
   dotOffline: {
-    backgroundColor: '#d97706',
+    backgroundColor: COLORS.noticeBorder,
   },
   syncStateText: {
-    fontSize: 13,
+    fontSize: 11.5,
     fontWeight: '700',
-    color: '#1e293b',
   },
-  syncDivider: {
-    color: '#94a3b8',
-    fontSize: 12,
+  syncStateTextOnline: {
+    color: COLORS.weightValue,
+  },
+  syncStateTextOffline: {
+    color: COLORS.noticeLabel,
   },
   pendingText: {
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: '600',
-    color: '#475569',
+    color: COLORS.textSecondary,
   },
   pendingTextHighlight: {
-    color: '#b45309',
+    color: COLORS.noticeLabel,
     fontWeight: '700',
   },
   lastSyncText: {
     fontSize: 11.5,
-    color: '#64748b',
-    marginTop: 2,
+    color: COLORS.textMuted,
+    marginTop: 4,
   },
   syncNowButton: {
-    backgroundColor: '#eff6ff',
+    backgroundColor: COLORS.brandTealSoft,
     borderWidth: 1,
-    borderColor: '#bfdbfe',
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    minWidth: 82,
+    borderColor: COLORS.brandTealBorder,
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    minWidth: 88,
     alignItems: 'center',
+    justifyContent: 'center',
   },
   syncNowButtonDisabled: {
-    opacity: 0.6,
+    opacity: 0.55,
   },
   syncNowText: {
-    color: '#1f538d',
+    color: COLORS.brandTealHover,
     fontSize: 12.5,
     fontWeight: '700',
   },
+
+  // --- Alert & Status Banners ---
   reauthBanner: {
-    backgroundColor: '#fef3c7',
+    backgroundColor: COLORS.noticeBg,
     borderBottomWidth: 1,
-    borderBottomColor: '#fde68a',
+    borderBottomColor: COLORS.noticeBorder,
     paddingHorizontal: 16,
     paddingVertical: 10,
     flexDirection: 'row',
@@ -753,57 +895,68 @@ const styles = StyleSheet.create({
   reauthText: {
     flex: 1,
     fontSize: 12.5,
-    color: '#92400e',
+    color: COLORS.noticeText,
     fontWeight: '600',
+    lineHeight: 17,
   },
   reauthButton: {
-    backgroundColor: '#d97706',
+    backgroundColor: COLORS.noticeBorder,
     borderRadius: 8,
     paddingHorizontal: 12,
-    paddingVertical: 6,
+    paddingVertical: 7,
   },
   reauthButtonText: {
-    color: '#ffffff',
+    color: '#FFFFFF',
     fontSize: 12,
     fontWeight: '700',
   },
   statusBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#e0f2fe',
+    backgroundColor: COLORS.brandTealSoft,
     paddingVertical: 10,
     paddingHorizontal: 16,
     borderBottomWidth: 1,
-    borderBottomColor: '#bae6fd',
+    borderBottomColor: COLORS.brandTealBorder,
     gap: 10,
   },
   statusBannerText: {
-    color: '#0c4a6e',
-    fontSize: 13.5,
-    fontWeight: '600',
+    flex: 1,
+    color: COLORS.brandTealHover,
+    fontSize: 13,
+    fontWeight: '700',
   },
   errorBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: '#fee2e2',
+    backgroundColor: COLORS.errorBg,
     paddingVertical: 10,
     paddingHorizontal: 16,
     borderBottomWidth: 1,
-    borderBottomColor: '#fecaca',
+    borderBottomColor: COLORS.errorBorder,
+    gap: 10,
   },
   errorBannerText: {
-    color: '#991b1b',
-    fontSize: 13,
+    color: COLORS.errorText,
+    fontSize: 12.5,
     fontWeight: '600',
     flex: 1,
-    marginRight: 10,
+    lineHeight: 17,
+  },
+  dismissBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+    backgroundColor: '#FECACA',
   },
   dismissText: {
-    color: '#991b1b',
+    color: COLORS.errorText,
     fontWeight: '700',
     fontSize: 12,
   },
+
+  // --- 2-Column Goat Card Grid (matches LandingScreen cards) ---
   gridContent: {
     padding: 12,
     paddingBottom: 96,
@@ -813,29 +966,23 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   card: {
-    width: '48.3%',
-    backgroundColor: '#ffffff',
-    borderRadius: 15,
+    width: '48.4%',
+    backgroundColor: COLORS.surfaceBg,
+    borderRadius: 14,
     borderWidth: 1,
-    borderColor: '#dce4ee',
-    padding: 12,
+    borderColor: COLORS.cardBorder,
+    padding: 10,
     marginBottom: 12,
-    alignItems: 'center',
-    elevation: 1,
-    shadowColor: '#0f172a',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 3,
   },
   imgBox: {
     width: '100%',
-    height: 112,
+    height: 114,
     borderRadius: 10,
-    backgroundColor: '#e9ecef',
+    backgroundColor: COLORS.imagePlaceholderBg,
     overflow: 'hidden',
     justifyContent: 'center',
     alignItems: 'center',
-    marginBottom: 10,
+    marginBottom: 8,
   },
   cardImage: {
     width: '100%',
@@ -847,41 +994,69 @@ const styles = StyleSheet.create({
     right: 6,
     paddingHorizontal: 7,
     paddingVertical: 2,
-    borderRadius: 999,
+    borderRadius: 6,
+    borderWidth: 1,
   },
   cardSyncPending: {
-    backgroundColor: 'rgba(217, 119, 6, 0.92)',
+    backgroundColor: COLORS.noticeBg,
+    borderColor: COLORS.noticeBorder,
   },
   cardSyncDone: {
-    backgroundColor: 'rgba(22, 163, 74, 0.9)',
+    backgroundColor: COLORS.weightBg,
+    borderColor: COLORS.weightBorder,
   },
   cardSyncPillText: {
-    color: '#ffffff',
     fontSize: 10,
     fontWeight: '700',
   },
+  cardSyncPillTextPending: {
+    color: COLORS.noticeLabel,
+  },
+  cardSyncPillTextDone: {
+    color: COLORS.weightValue,
+  },
   noImageText: {
-    fontSize: 12,
-    color: '#6c757d',
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: COLORS.textMuted,
   },
   cardTitle: {
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '700',
-    color: '#212529',
-    textAlign: 'center',
+    color: COLORS.textPrimary,
+    paddingHorizontal: 2,
   },
   cardSub: {
-    fontSize: 12.5,
-    color: '#6c757d',
+    fontSize: 11.5,
+    color: COLORS.textSecondary,
     marginTop: 2,
-    marginBottom: 10,
-    textAlign: 'center',
+    marginBottom: 6,
+    paddingHorizontal: 2,
+  },
+  rfidPill: {
+    width: '100%',
+    height: 24,
+    borderRadius: 6,
+    backgroundColor: COLORS.subtleBg,
+    borderWidth: 1,
+    borderColor: COLORS.cardBorder,
+    justifyContent: 'center',
+    paddingHorizontal: 8,
+    marginBottom: 8,
+  },
+  rfidPillText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    fontFamily: MONO_FONT,
+    color: COLORS.textMuted,
   },
   weightBox: {
     width: '100%',
-    height: 40,
-    borderRadius: 8,
-    backgroundColor: '#F0FDF4',
+    height: 38,
+    borderRadius: 10,
+    backgroundColor: COLORS.weightBg,
+    borderWidth: 1,
+    borderColor: COLORS.weightBorder,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -890,55 +1065,95 @@ const styles = StyleSheet.create({
   weightLabel: {
     fontSize: 10,
     fontWeight: '700',
-    color: '#48BB78',
+    letterSpacing: 0.5,
+    color: COLORS.weightLabel,
   },
   weightValue: {
-    fontSize: 14.5,
+    fontSize: 14,
     fontWeight: '700',
-    color: '#2F855A',
+    color: COLORS.weightValue,
   },
+
+  // --- Empty State ---
   emptyState: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    paddingHorizontal: 32,
-    paddingVertical: 60,
+    paddingHorizontal: 16,
+    paddingVertical: 40,
+  },
+  emptyCard: {
+    width: '100%',
+    maxWidth: 360,
+    backgroundColor: COLORS.surfaceBg,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: COLORS.cardBorder,
+    padding: 24,
+    alignItems: 'center',
+  },
+  emptyBadge: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: COLORS.brandTealSoft,
+    borderWidth: 2,
+    borderColor: COLORS.brandTealBorder,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 12,
+  },
+  emptyBadgeText: {
+    color: COLORS.brandTealHover,
+    fontSize: 15,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  emptyOverline: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+    color: COLORS.textMuted,
+    marginBottom: 4,
   },
   emptyTitle: {
     fontSize: 18,
     fontWeight: '700',
-    color: '#212529',
+    color: COLORS.textPrimary,
     marginBottom: 8,
   },
   emptyBody: {
-    fontSize: 14,
-    color: '#6c757d',
+    fontSize: 13.5,
+    color: COLORS.textSecondary,
     textAlign: 'center',
-    lineHeight: 20,
+    lineHeight: 19,
   },
+
+  // --- Bottom Action Bar ---
   bottomBar: {
     position: 'absolute',
     left: 0,
     right: 0,
     bottom: 0,
-    backgroundColor: '#ffffff',
-    borderTopWidth: 1,
-    borderTopColor: '#dce4ee',
+    backgroundColor: COLORS.headerBg,
+    borderTopWidth: 2,
+    borderTopColor: COLORS.headerBorder,
     paddingHorizontal: 16,
     paddingVertical: 12,
   },
   scanButton: {
-    backgroundColor: '#1f538d',
-    borderRadius: 12,
-    paddingVertical: 14,
+    height: 50,
+    backgroundColor: COLORS.brandTeal,
+    borderRadius: 10,
     alignItems: 'center',
+    justifyContent: 'center',
   },
   scanButtonDisabled: {
-    opacity: 0.6,
+    opacity: 0.55,
   },
   scanButtonText: {
-    color: '#ffffff',
-    fontSize: 15.5,
+    color: '#FFFFFF',
+    fontSize: 15,
     fontWeight: '700',
   },
 });

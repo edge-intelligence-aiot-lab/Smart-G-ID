@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Image,
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -15,6 +16,38 @@ interface Props {
   onClose: () => void;
 }
 
+// Shared High-Contrast Agri-Tech Palette (matches End-Edge kiosk screens)
+const COLORS = {
+  canvasBg: '#F1F5F9',
+  headerBg: '#FFFFFF',
+  headerBorder: '#CBD5E1',
+  surfaceBg: '#FFFFFF',
+  subtleBg: '#F8FAFC',
+  cardBorder: '#E2E8F0',
+  imagePlaceholderBg: '#E2E8F0',
+  buttonBorder: '#94A3B8',
+
+  textPrimary: '#0F172A',
+  textSecondary: '#334155',
+  textMuted: '#64748B',
+
+  brandTeal: '#0D9488',
+  brandTealHover: '#0F766E',
+  brandTealSoft: '#F0FDFA',
+  brandTealBorder: '#99F6E4',
+
+  weightBg: '#ECFDF5',
+  weightBorder: '#A7F3D0',
+  weightLabel: '#059669',
+  weightValue: '#065F46',
+} as const;
+
+const MONO_FONT = Platform.select({
+  ios: 'Menlo',
+  android: 'monospace',
+  default: 'monospace',
+});
+
 const ANGLE_LABELS: Record<CameraAngle, string> = {
   Face: 'Face',
   LeftSide: 'Left Side',
@@ -24,15 +57,34 @@ const ANGLE_LABELS: Record<CameraAngle, string> = {
 
 const FIELD_LABELS: Record<string, string> = {
   breed: 'Breed',
-  sex: 'Sex',
+  sex: 'Gender',
+  gender: 'Gender',
   age: 'Age',
   health: 'Health',
   dateSaved: 'Date Saved',
+  date_saved: 'Date Saved',
   sourceDeviceId: 'Terminal',
 };
 
+const FIELD_ORDER = [
+  'breed',
+  'sex',
+  'gender',
+  'age',
+  'health',
+  'dateSaved',
+  'date_saved',
+  'sourceDeviceId',
+];
+
 function toDataUri(raw: string): string {
   return raw.startsWith('data:image') ? raw : `data:image/jpeg;base64,${raw}`;
+}
+
+function formatWeight(rawWeight: unknown): string {
+  const text = String(rawWeight ?? '').trim();
+  if (!text) return '0.00 kg';
+  return text.toLowerCase().endsWith('kg') ? text : `${text} kg`;
 }
 
 export function resolveGoatImageUri(goat: GoatProfile, angle?: CameraAngle): string | null {
@@ -72,9 +124,10 @@ export function GoatDetailModal({ goat, onClose }: Props) {
   if (!goat) return null;
 
   const imageUri = resolveGoatImageUri(goat, availableAngles.length > 0 ? activeAngle : undefined);
-  const displayTitle = goat.name || goat.breed || 'Unknown';
+  const displayTitle = goat.name || goat.breed || 'Unnamed Goat';
+  const rfidText = String(goat.id || 'N/A').trim();
 
-const reservedKeys = new Set([
+  const reservedKeys = new Set([
     'id',
     'recordId',
     'userId',
@@ -91,81 +144,132 @@ const reservedKeys = new Set([
     'updatedAt',
   ]);
 
-  const extraEntries = Object.entries(goat).filter(
-    ([key, val]) =>
-      !reservedKeys.has(key) &&
-      val !== undefined &&
-      val !== null &&
-      val !== '' &&
-      typeof val !== 'object'
-  );
+  const extraEntries = Object.entries(goat)
+    .filter(
+      ([key, val]) =>
+        !reservedKeys.has(key) &&
+        val !== undefined &&
+        val !== null &&
+        val !== '' &&
+        typeof val !== 'object'
+    )
+    .sort(([a], [b]) => {
+      const idxA = FIELD_ORDER.indexOf(a);
+      const idxB = FIELD_ORDER.indexOf(b);
+      if (idxA === -1 && idxB === -1) return a.localeCompare(b);
+      if (idxA === -1) return 1;
+      if (idxB === -1) return -1;
+      return idxA - idxB;
+    });
 
   return (
     <Modal visible={Boolean(goat)} animationType="slide" transparent onRequestClose={onClose}>
       <View style={styles.backdrop}>
         <View style={styles.sheet}>
+          {/* High-Contrast Top Header Bar (matches DetailScreen header) */}
           <View style={styles.sheetHeader}>
-            <Text style={styles.sheetTitle}>{displayTitle}</Text>
-            <TouchableOpacity style={styles.closeBtn} onPress={onClose}>
+            <View style={styles.titleBlock}>
+              <View style={styles.accentBar} />
+              <View style={styles.titleCol}>
+                <Text style={styles.sheetTitle} numberOfLines={1}>
+                  {displayTitle}
+                </Text>
+                <Text style={styles.sheetSubtitle} numberOfLines={1}>
+                  RFID  {rfidText}
+                </Text>
+              </View>
+            </View>
+
+            <TouchableOpacity style={styles.closeBtn} onPress={onClose} activeOpacity={0.75}>
               <Text style={styles.closeBtnText}>Close</Text>
             </TouchableOpacity>
           </View>
 
-          <ScrollView contentContainerStyle={styles.sheetContent}>
-            <View style={styles.imageBox}>
-              {imageUri ? (
-                <Image source={{ uri: imageUri }} style={styles.image} resizeMode="cover" />
-              ) : (
-                <Text style={styles.noImageText}>[ No Image Found ]</Text>
-              )}
-            </View>
-
-            {/* 4-Angle Camera Tabs (Face / LeftSide / RightSide / Rear) */}
-            {availableAngles.length > 1 && (
-              <View style={styles.angleRow}>
-                {availableAngles.map((angle) => {
-                  const selected = angle === activeAngle;
-                  return (
-                    <TouchableOpacity
-                      key={angle}
-                      style={[styles.angleChip, selected && styles.angleChipActive]}
-                      onPress={() => setActiveAngle(angle)}
-                    >
-                      <Text style={[styles.angleChipText, selected && styles.angleChipTextActive]}>
-                        {ANGLE_LABELS[angle]}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
+          <ScrollView
+            contentContainerStyle={styles.sheetContent}
+            showsVerticalScrollIndicator={false}
+          >
+            {/* Card 1: Captured Photos */}
+            <View style={styles.card}>
+              <View style={styles.cardHeaderRow}>
+                <Text style={styles.cardSectionLabel}>Captured Photos</Text>
+                {availableAngles.length > 0 && (
+                  <Text style={styles.activeAngleBadge}>{ANGLE_LABELS[activeAngle]}</Text>
+                )}
               </View>
-            )}
 
-            <Text style={styles.rfidLabel}>RFID: {goat.id || 'Unknown'}</Text>
+              <View style={styles.imageBox}>
+                {imageUri ? (
+                  <Image source={{ uri: imageUri }} style={styles.image} resizeMode="cover" />
+                ) : (
+                  <Text style={styles.noImageText}>No Photo Available</Text>
+                )}
+              </View>
 
-            <View style={styles.weightBox}>
-              <Text style={styles.weightTitle}>WEIGHT:</Text>
-              <Text style={styles.weightValue}>{goat.weight || '0.00 kg'}</Text>
+              {/* 4-Angle Camera Selector (Face / LeftSide / RightSide / Rear) */}
+              {availableAngles.length > 1 && (
+                <View style={styles.angleRow}>
+                  {availableAngles.map((angle) => {
+                    const selected = angle === activeAngle;
+                    return (
+                      <TouchableOpacity
+                        key={angle}
+                        style={[styles.angleChip, selected && styles.angleChipActive]}
+                        onPress={() => setActiveAngle(angle)}
+                        activeOpacity={0.75}
+                      >
+                        <Text
+                          style={[styles.angleChipText, selected && styles.angleChipTextActive]}
+                        >
+                          {ANGLE_LABELS[angle]}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              )}
             </View>
 
-            <View style={styles.metaCard}>
-              {extraEntries.length === 0 ? (
-                <Text style={styles.emptyMeta}>No additional profile fields recorded.</Text>
-              ) : (
-                extraEntries.map(([key, value], idx) => (
-                  <View
-                    key={key}
-                    style={[
-                      styles.metaRow,
-                      idx === extraEntries.length - 1 && styles.metaRowLast,
-                    ]}
-                  >
-                    <Text style={styles.metaKey}>
-                      {(FIELD_LABELS[key] || key).toUpperCase()}
+            {/* Card 2: Weight Summary & Profile Details (matches DetailScreen right card) */}
+            <View style={styles.card}>
+              <View style={styles.weightBox}>
+                <Text style={styles.weightTitle}>RECORDED WEIGHT</Text>
+                <Text style={styles.weightValue}>{formatWeight(goat.weight)}</Text>
+              </View>
+
+              <View style={styles.detailsList}>
+                {/* Dedicated Monospace RFID Row */}
+                <View
+                  style={[
+                    styles.metaRow,
+                    extraEntries.length === 0 && styles.metaRowLast,
+                  ]}
+                >
+                  <Text style={styles.metaKey}>RFID</Text>
+                  <View style={styles.rfidPill}>
+                    <Text style={styles.rfidPillText} numberOfLines={1}>
+                      {rfidText}
                     </Text>
-                    <Text style={styles.metaVal}>{String(value)}</Text>
                   </View>
-                ))
-              )}
+                </View>
+
+                {extraEntries.length === 0 ? (
+                  <Text style={styles.emptyMeta}>No additional profile fields recorded.</Text>
+                ) : (
+                  extraEntries.map(([key, value], idx) => (
+                    <View
+                      key={key}
+                      style={[
+                        styles.metaRow,
+                        idx === extraEntries.length - 1 && styles.metaRowLast,
+                      ]}
+                    >
+                      <Text style={styles.metaKey}>{FIELD_LABELS[key] || key}</Text>
+                      <Text style={styles.metaVal}>{String(value)}</Text>
+                    </View>
+                  ))
+                )}
+              </View>
             </View>
           </ScrollView>
         </View>
@@ -181,144 +285,207 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-end',
   },
   sheet: {
-    backgroundColor: '#ffffff',
+    backgroundColor: COLORS.canvasBg,
     borderTopLeftRadius: 20,
     borderTopRightRadius: 20,
-    maxHeight: '88%',
-    paddingBottom: 24,
+    maxHeight: '90%',
+    overflow: 'hidden',
   },
   sheetHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: '#1f538d',
-    paddingHorizontal: 20,
-    paddingVertical: 16,
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
+    backgroundColor: COLORS.headerBg,
+    paddingHorizontal: 18,
+    paddingVertical: 14,
+    borderBottomWidth: 2,
+    borderBottomColor: COLORS.headerBorder,
+  },
+  titleBlock: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    marginRight: 12,
+  },
+  accentBar: {
+    width: 4,
+    borderRadius: 2,
+    backgroundColor: COLORS.brandTeal,
+    marginRight: 12,
+    marginVertical: 2,
+  },
+  titleCol: {
+    flex: 1,
+    justifyContent: 'center',
   },
   sheetTitle: {
-    color: '#ffffff',
+    color: COLORS.textPrimary,
     fontSize: 20,
     fontWeight: '700',
   },
+  sheetSubtitle: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    fontFamily: MONO_FONT,
+    marginTop: 2,
+  },
   closeBtn: {
-    backgroundColor: 'rgba(255, 255, 255, 0.18)',
+    backgroundColor: COLORS.canvasBg,
+    borderWidth: 1,
+    borderColor: COLORS.buttonBorder,
     paddingHorizontal: 14,
-    paddingVertical: 6,
-    borderRadius: 8,
+    paddingVertical: 8,
+    borderRadius: 10,
   },
   closeBtnText: {
-    color: '#ffffff',
-    fontWeight: '600',
+    color: COLORS.textPrimary,
+    fontWeight: '700',
     fontSize: 13,
   },
   sheetContent: {
-    padding: 20,
+    padding: 16,
+    paddingBottom: 28,
+    gap: 14,
+  },
+  card: {
+    backgroundColor: COLORS.surfaceBg,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: COLORS.cardBorder,
+    padding: 14,
+  },
+  cardHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  cardSectionLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.textMuted,
+  },
+  activeAngleBadge: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.brandTeal,
   },
   imageBox: {
-    height: 200,
-    borderRadius: 12,
-    backgroundColor: '#e9ecef',
+    height: 210,
+    borderRadius: 10,
+    backgroundColor: COLORS.imagePlaceholderBg,
+    borderWidth: 1,
+    borderColor: COLORS.cardBorder,
     overflow: 'hidden',
     justifyContent: 'center',
     alignItems: 'center',
-    marginBottom: 12,
   },
   image: {
     width: '100%',
     height: '100%',
   },
   noImageText: {
-    color: '#6c757d',
-    fontSize: 14,
+    color: COLORS.textMuted,
+    fontSize: 13,
+    fontWeight: '600',
   },
   angleRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 8,
-    marginBottom: 14,
+    marginTop: 12,
   },
   angleChip: {
     paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 999,
-    backgroundColor: '#f1f5f9',
+    paddingVertical: 7,
+    borderRadius: 10,
+    backgroundColor: COLORS.subtleBg,
     borderWidth: 1,
-    borderColor: '#cbd5e1',
+    borderColor: COLORS.cardBorder,
   },
   angleChipActive: {
-    backgroundColor: '#1f538d',
-    borderColor: '#1f538d',
+    backgroundColor: COLORS.brandTealSoft,
+    borderColor: COLORS.brandTeal,
+    borderWidth: 1.5,
   },
   angleChipText: {
     fontSize: 12.5,
-    fontWeight: '600',
-    color: '#334155',
+    fontWeight: '700',
+    color: COLORS.textSecondary,
   },
   angleChipTextActive: {
-    color: '#ffffff',
-  },
-  rfidLabel: {
-    fontSize: 15,
-    color: '#6c757d',
-    fontWeight: '600',
-    marginBottom: 14,
+    color: COLORS.brandTealHover,
   },
   weightBox: {
-    height: 54,
-    borderRadius: 10,
-    backgroundColor: '#F0FDF4',
+    minHeight: 60,
+    borderRadius: 12,
+    backgroundColor: COLORS.weightBg,
+    borderWidth: 1,
+    borderColor: COLORS.weightBorder,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 18,
-    marginBottom: 18,
+    paddingHorizontal: 16,
+    marginBottom: 10,
   },
   weightTitle: {
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: '700',
-    color: '#48BB78',
+    letterSpacing: 0.6,
+    color: COLORS.weightLabel,
   },
   weightValue: {
-    fontSize: 20,
+    fontSize: 22,
     fontWeight: '700',
-    color: '#2F855A',
+    color: COLORS.weightValue,
   },
-  metaCard: {
-    backgroundColor: '#f8fafc',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#dce4ee',
-    paddingHorizontal: 14,
-    paddingVertical: 4,
+  detailsList: {
+    paddingHorizontal: 2,
   },
   emptyMeta: {
-    color: '#6c757d',
+    color: COLORS.textMuted,
     fontSize: 13,
     textAlign: 'center',
-    paddingVertical: 12,
+    paddingTop: 12,
+    paddingBottom: 4,
   },
   metaRow: {
     flexDirection: 'row',
+    alignItems: 'center',
     justifyContent: 'space-between',
-    paddingVertical: 10,
+    paddingVertical: 11,
     borderBottomWidth: 1,
-    borderBottomColor: '#e2e8f0',
+    borderBottomColor: COLORS.cardBorder,
   },
   metaRowLast: {
     borderBottomWidth: 0,
+    paddingBottom: 2,
   },
   metaKey: {
-    fontSize: 12,
+    fontSize: 13,
     fontWeight: '700',
-    color: '#475569',
+    color: COLORS.textMuted,
   },
   metaVal: {
     fontSize: 14,
-    color: '#212529',
+    color: COLORS.textPrimary,
     fontWeight: '500',
     maxWidth: '62%',
     textAlign: 'right',
+  },
+  rfidPill: {
+    backgroundColor: COLORS.subtleBg,
+    borderWidth: 1,
+    borderColor: COLORS.cardBorder,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    maxWidth: '66%',
+  },
+  rfidPillText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    fontFamily: MONO_FONT,
+    color: COLORS.textPrimary,
   },
 });
