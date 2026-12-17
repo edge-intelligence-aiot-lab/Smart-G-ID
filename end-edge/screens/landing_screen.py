@@ -3,6 +3,9 @@ import os
 import json
 import customtkinter as ctk
 from PIL import Image, ImageOps
+import config
+
+ENABLE_SCALE_TEST_SCREEN = getattr(config, "ENABLE_SCALE_TEST_SCREEN", False)
 
 
 class LandingScreen(ctk.CTkFrame):
@@ -41,7 +44,7 @@ class LandingScreen(ctk.CTkFrame):
         self.title_font = ctk.CTkFont(family="Arial", size=22, weight="bold")
         self.status_font = ctk.CTkFont(family="Arial", size=12, weight="bold")
         self.account_font = ctk.CTkFont(family="Arial", size=13)
-        self.btn_font = ctk.CTkFont(family="Arial", size=14, weight="bold")
+        self.btn_font = ctk.CTkFont(family="Arial", size=13, weight="bold")
 
         self.card_title_font = ctk.CTkFont(family="Arial", size=15, weight="bold")
         self.card_sub_font = ctk.CTkFont(family="Arial", size=11)
@@ -79,7 +82,7 @@ class LandingScreen(ctk.CTkFrame):
         ctk.CTkButton(
             header,
             text="Exit",
-            width=76,
+            width=70,
             height=44,
             corner_radius=10,
             font=self.btn_font,
@@ -89,12 +92,12 @@ class LandingScreen(ctk.CTkFrame):
             border_width=1,
             border_color="#EF4444",
             command=self.controller.exit_kiosk,
-        ).pack(side="right", padx=(0, 18), pady=20)
+        ).pack(side="right", padx=(0, 16), pady=20)
 
         ctk.CTkButton(
             header,
             text="Logout",
-            width=92,
+            width=86,
             height=44,
             corner_radius=10,
             font=self.btn_font,
@@ -104,12 +107,12 @@ class LandingScreen(ctk.CTkFrame):
             border_width=1,
             border_color="#94A3B8",
             command=self.controller.logout,
-        ).pack(side="right", padx=(0, 10), pady=20)
+        ).pack(side="right", padx=(0, 8), pady=20)
 
         ctk.CTkButton(
             header,
             text="Calibrate",
-            width=106,
+            width=98,
             height=44,
             corner_radius=10,
             font=self.btn_font,
@@ -119,12 +122,28 @@ class LandingScreen(ctk.CTkFrame):
             border_width=1,
             border_color="#F59E0B",
             command=lambda: self.controller.show_frame("CalibrationScreen"),
-        ).pack(side="right", padx=(0, 10), pady=20)
+        ).pack(side="right", padx=(0, 8), pady=20)
+
+        if ENABLE_SCALE_TEST_SCREEN:
+            ctk.CTkButton(
+                header,
+                text="Test Scale",
+                width=104,
+                height=44,
+                corner_radius=10,
+                font=self.btn_font,
+                fg_color="#EEF2FF",
+                hover_color="#E0E7FF",
+                text_color="#3730A3",
+                border_width=1,
+                border_color="#6366F1",
+                command=lambda: self.controller.show_frame("ScaleTestScreen"),
+            ).pack(side="right", padx=(0, 8), pady=20)
 
         ctk.CTkButton(
             header,
             text="Sync Mobile",
-            width=132,
+            width=122,
             height=44,
             corner_radius=10,
             font=self.btn_font,
@@ -132,7 +151,7 @@ class LandingScreen(ctk.CTkFrame):
             hover_color=self.BRAND_TEAL_HOVER,
             text_color="#FFFFFF",
             command=lambda: self.controller.show_frame("SyncQrScreen"),
-        ).pack(side="right", padx=(0, 10), pady=20)
+        ).pack(side="right", padx=(0, 8), pady=20)
 
         # Left-side title & status
         title_box = ctk.CTkFrame(header, fg_color="transparent")
@@ -212,8 +231,8 @@ class LandingScreen(ctk.CTkFrame):
             display_name = account
 
         display_name = str(display_name).strip()
-        if len(display_name) > 24:
-            display_name = display_name[:21] + "..."
+        if len(display_name) > 22:
+            display_name = display_name[:19] + "..."
 
         if display_name:
             self.account_label.configure(text=f"{display_name}  |  Tap tag")

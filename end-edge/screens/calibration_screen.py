@@ -27,7 +27,7 @@ class CalibrationScreen(ctk.CTkFrame):
     def __init__(self, parent, controller):
         super().__init__(parent, fg_color=self.CANVAS_BG)
         self.controller = controller
-        self.known_weight = 1.725
+        self.known_weight = 1.72
         self._step_pills = []
 
         # Typography
@@ -102,7 +102,7 @@ class CalibrationScreen(ctk.CTkFrame):
 
         ctk.CTkLabel(
             text_col,
-            text="5.0 kg Reference Standard",
+            text="1.725 kg Reference Standard",
             font=self.sub_font,
             text_color=self.TEXT_MUTED,
             anchor="w",
@@ -126,7 +126,7 @@ class CalibrationScreen(ctk.CTkFrame):
         stepper_row = ctk.CTkFrame(center_box, fg_color="transparent")
         stepper_row.pack(pady=(0, 18))
 
-        step_names = ["1. Zero Scale", "2. 5.0 kg Load", "3. Live Check"]
+        step_names = ["1. Zero Scale", "2. 1.72 kg Load", "3. Live Check"]
         for idx, name in enumerate(step_names):
             pill = ctk.CTkFrame(
                 stepper_row,
@@ -229,7 +229,7 @@ class CalibrationScreen(ctk.CTkFrame):
         )
         self.cal_btn = ctk.CTkButton(
             self.btn_frame,
-            text="2. Calibrate (5.0 kg)",
+            text="2. Calibrate (1.72 kg)",
             width=230,
             height=48,
             corner_radius=10,
@@ -315,9 +315,9 @@ class CalibrationScreen(ctk.CTkFrame):
 
     def on_tare_done(self):
         self._set_active_step(1)
-        self.step_label.configure(text="Step 2 of 3: Place 5.0 kg Weight")
+        self.step_label.configure(text="Step 2 of 3: Place 1.72 kg Weight")
         self.instruction_label.configure(
-            text="Place your 5.0 kg reference weight on the center of the platform.\nWait for it to settle, then tap '2. Calibrate (5.0 kg)'."
+            text="Place your 1.72 kg reference weight on the center of the platform.\nWait for it to settle, then tap '2. Calibrate (1.72 kg)'."
         )
         self.readout_label.configure(text="0.00 kg")
         self.show_buttons([self.cal_btn])
@@ -330,7 +330,7 @@ class CalibrationScreen(ctk.CTkFrame):
         self._set_active_step(2)
         self.step_label.configure(text="Step 3 of 3: Live Accuracy Check")
         self.instruction_label.configure(
-            text="Calibration saved! Leave the 5.0 kg weight on or remove/re-place it\nto verify accuracy. Tap 'Done & Save' when satisfied."
+            text="Calibration saved! Leave the 1.72 kg weight on or remove/re-place it\nto verify accuracy. Tap 'Done & Save' when satisfied."
         )
         self.factor_label.configure(text=f"New saved factor: {new_factor:.4f}")
         self.show_buttons([self.recal_btn, self.done_btn])

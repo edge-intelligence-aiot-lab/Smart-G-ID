@@ -4,6 +4,7 @@ import serial
 import os
 import json
 import shutil
+import config
 from config import BG_LIGHT, ESP32_PORT, BAUD_RATE
 
 # Import screens and BLE server
@@ -17,6 +18,10 @@ from screens.edit_prompt_screen import EditPromptScreen
 from screens.calibration_screen import CalibrationScreen
 from screens.sync_qr_screen import SyncQrScreen
 from ble_sync_server import BleSyncServer
+
+ENABLE_SCALE_TEST_SCREEN = getattr(config, "ENABLE_SCALE_TEST_SCREEN", False)
+if ENABLE_SCALE_TEST_SCREEN:
+    from screens.scale_test_screen import ScaleTestScreen
 
 ctk.set_appearance_mode("Light")
 
@@ -48,8 +53,7 @@ class SmartScaleApp(ctk.CTk):
         self.container.grid_rowconfigure(0, weight=1)
         self.container.grid_columnconfigure(0, weight=1)
 
-        self.frames = {}
-        for F in (
+        screen_classes = [
             LoginScreen,
             LandingScreen,
             PreparationScreen,
@@ -59,7 +63,12 @@ class SmartScaleApp(ctk.CTk):
             EditPromptScreen,
             CalibrationScreen,
             SyncQrScreen,
-        ):
+        ]
+        if ENABLE_SCALE_TEST_SCREEN:
+            screen_classes.append(ScaleTestScreen)
+
+        self.frames = {}
+        for F in screen_classes:
             frame = F(parent=self.container, controller=self)
             self.frames[F.__name__] = frame
             frame.grid(row=0, column=0, sticky="nsew")
@@ -168,9 +177,15 @@ class SmartScaleApp(ctk.CTk):
     def handle_uart_message(self, line):
         print(f"ESP32 -> Pi: {line}")
 
-        # --- CALIBRATION MESSAGES ---
+        # --- CALIBRATION & LIVE SCALE TEST MESSAGES ---
         if line == "STATUS:CAL_TARE_DONE":
-            self.frames["CalibrationScreen"].on_tare_done()
+            if (
+                self.current_frame_name == "ScaleTestScreen"
+                and "ScaleTestScreen" in self.frames
+            ):
+                self.frames["ScaleTestScreen"].on_tare_done()
+            else:
+                self.frames["CalibrationScreen"].on_tare_done()
             return
         elif line.startswith("CAL_FACTOR:"):
             try:
@@ -182,11 +197,22 @@ class SmartScaleApp(ctk.CTk):
             return
         elif line.startswith("LIVE_WEIGHT:"):
             weight_val = line.split(":")[1]
-            self.frames["CalibrationScreen"].update_live_weight(weight_val)
+            if (
+                self.current_frame_name == "ScaleTestScreen"
+                and "ScaleTestScreen" in self.frames
+            ):
+                self.frames["ScaleTestScreen"].update_live_weight(weight_val)
+            else:
+                self.frames["CalibrationScreen"].update_live_weight(weight_val)
             return
 
-        # Ignore RFID scans while logged out, calibrating, or syncing to mobile
-        if self.current_frame_name in ("LoginScreen", "CalibrationScreen", "SyncQrScreen"):
+        # Ignore RFID scans while logged out, calibrating, testing scale, or syncing to mobile
+        if self.current_frame_name in (
+            "LoginScreen",
+            "CalibrationScreen",
+            "SyncQrScreen",
+            "ScaleTestScreen",
+        ):
             return
 
         # --- NORMAL WORKFLOW MESSAGES ---
@@ -280,6 +306,8 @@ class SmartScaleApp(ctk.CTk):
             frame.on_show()
 
     def exit_kiosk(self):
+        if self.current_frame_name in ("CalibrationScreen", "ScaleTestScreen"):
+            self.send_uart_command("CMD:LIVE_STOP")
         if hasattr(self, "ble_server") and self.ble_server:
             self.ble_server.shutdown()
         if self.serial_port:
