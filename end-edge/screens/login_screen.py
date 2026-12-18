@@ -45,18 +45,30 @@ class LoginScreen(ctk.CTkFrame):
     STATUS_ERR_HDR = "#DC2626"
     STATUS_ERR_FG = "#B91C1C"
 
+    TIMER_IDLE_BG = "#EEF2FF"
+    TIMER_IDLE_BORDER = "#6366F1"
+    TIMER_IDLE_HDR = "#4338CA"
+    TIMER_IDLE_FG = "#1E1B4B"
+
     def __init__(self, parent, controller, qr_size=260, allow_dev_bypass=False):
         super().__init__(parent, fg_color=self.CANVAS_BG)
         self.controller = controller
         self.qr_size = qr_size
         self.allow_dev_bypass = allow_dev_bypass
+        self.is_testing = bool(getattr(self.controller, "testing", False))
 
         self.qr_label = None
         self._qr_ctk_image = None
         self._retry_job = None
         self._transition_job = None
+        self._timer_job = None
         self._retry_count = 0
         self._is_active = False
+
+        # Test-mode UI widgets (created only when TESTING = True)
+        self.timer_box = None
+        self.timer_hdr_label = None
+        self.timer_val_label = None
 
         # Typography
         self.title_font = ctk.CTkFont(family="Arial", size=22, weight="bold")
@@ -67,6 +79,8 @@ class LoginScreen(ctk.CTkFrame):
         self.step_text_font = ctk.CTkFont(family="Arial", size=14)
         self.status_val_font = ctk.CTkFont(family="Arial", size=16, weight="bold")
         self.meta_font = ctk.CTkFont(family="Courier", size=12, weight="bold")
+        self.timer_hdr_font = ctk.CTkFont(family="Arial", size=10, weight="bold")
+        self.timer_val_font = ctk.CTkFont(family="Courier", size=13, weight="bold")
         self.btn_font = ctk.CTkFont(family="Arial", size=14, weight="bold")
         self.qr_msg_font = ctk.CTkFont(family="Arial", size=15, weight="bold")
 
@@ -119,6 +133,40 @@ class LoginScreen(ctk.CTkFrame):
             text_color=self.TEXT_MUTED,
             anchor="w",
         ).pack(anchor="w", pady=(2, 0))
+
+        # Right: Testing-Only Live BLE/QR Handoff Timer Badge
+        if self.is_testing:
+            self.timer_box = ctk.CTkFrame(
+                header,
+                height=56,
+                corner_radius=10,
+                fg_color=self.TIMER_IDLE_BG,
+                border_width=1,
+                border_color=self.TIMER_IDLE_BORDER,
+            )
+            self.timer_box.pack(side="right", padx=(10, 20), pady=14)
+            self.timer_box.pack_propagate(False)
+
+            timer_inner = ctk.CTkFrame(self.timer_box, fg_color="transparent")
+            timer_inner.pack(expand=True, fill="both", padx=14, pady=6)
+
+            self.timer_hdr_label = ctk.CTkLabel(
+                timer_inner,
+                text="TEST MODE  •  LOGIN HANDOFF TIMER",
+                font=self.timer_hdr_font,
+                text_color=self.TIMER_IDLE_HDR,
+                anchor="w",
+            )
+            self.timer_hdr_label.pack(anchor="w")
+
+            self.timer_val_label = ctk.CTkLabel(
+                timer_inner,
+                text="QR Wait: 00.0s  |  BLE: 0.00s",
+                font=self.timer_val_font,
+                text_color=self.TIMER_IDLE_FG,
+                anchor="w",
+            )
+            self.timer_val_label.pack(anchor="w", pady=(2, 0))
 
         # --- Main Two-Column Body ---
         body = ctk.CTkFrame(self, fg_color="transparent")
@@ -327,6 +375,15 @@ class LoginScreen(ctk.CTkFrame):
         self._is_active = True
         self._retry_count = 0
         self.refresh_btn.configure(state="normal")
+        if self.is_testing:
+            self._set_timer_display(
+                "TEST MODE  •  LOGIN HANDOFF TIMER",
+                "Starting BLE...",
+                self.TIMER_IDLE_BG,
+                self.TIMER_IDLE_BORDER,
+                self.TIMER_IDLE_HDR,
+                self.TIMER_IDLE_FG,
+            )
         self._begin_ble_login()
 
     def on_hide(self):
@@ -346,7 +403,7 @@ class LoginScreen(ctk.CTkFrame):
         self.on_show()
 
     def _cancel_jobs(self):
-        for attr in ("_retry_job", "_transition_job"):
+        for attr in ("_retry_job", "_transition_job", "_timer_job"):
             job = getattr(self, attr, None)
             if job is not None:
                 try:
@@ -401,6 +458,8 @@ class LoginScreen(ctk.CTkFrame):
             self.STATUS_IDLE_BORDER,
             self.STATUS_IDLE_HDR,
         )
+        if self.is_testing:
+            self._poll_timing()
 
     def _render_qr(self, payload):
         qr_text = json.dumps(payload, separators=(",", ":"))
@@ -413,6 +472,50 @@ class LoginScreen(ctk.CTkFrame):
             light_image=img, dark_image=img, size=(self.qr_size, self.qr_size)
         )
         self._set_qr_display(ctk_img=ctk_img)
+
+    # --- TESTING-ONLY LIVE TIMER POLLING ---
+    def _set_timer_display(self, header_text, value_text, bg, border, hdr_fg, val_fg):
+        if not self.is_testing or self.timer_box is None:
+            return
+        self.timer_box.configure(fg_color=bg, border_color=border)
+        self.timer_hdr_label.configure(text=header_text, text_color=hdr_fg)
+        self.timer_val_label.configure(text=value_text, text_color=val_fg)
+
+    def _poll_timing(self):
+        if not self.is_testing or not self._is_active:
+            self._timer_job = None
+            return
+
+        ble = self.controller.ble_server
+        if ble and hasattr(ble, "get_timing_snapshot"):
+            snap = ble.get_timing_snapshot()
+            if snap.get("active") and snap.get("mode") == "login":
+                phase = snap.get("phase", "waiting_scan")
+                sess_s = snap.get("session_elapsed_s", 0.0)
+                ble_s = snap.get("handoff_elapsed_s", 0.0)
+                kb = snap.get("payload_bytes", 0) / 1024.0
+
+                if phase in ("authenticated", "receiving", "applying"):
+                    stage = phase.upper()
+                    self._set_timer_display(
+                        f"TEST MODE  •  LOGIN {stage}",
+                        f"BLE: {ble_s:5.2f}s  |  {kb:5.1f} KB  |  Total: {sess_s:5.1f}s",
+                        self.STATUS_BUSY_BG,
+                        self.STATUS_BUSY_BORDER,
+                        self.STATUS_BUSY_HDR,
+                        self.STATUS_BUSY_FG,
+                    )
+                else:
+                    self._set_timer_display(
+                        "TEST MODE  •  LOGIN HANDOFF TIMER",
+                        f"QR Wait: {sess_s:5.1f}s  |  BLE: 0.00s",
+                        self.TIMER_IDLE_BG,
+                        self.TIMER_IDLE_BORDER,
+                        self.TIMER_IDLE_HDR,
+                        self.TIMER_IDLE_FG,
+                    )
+
+        self._timer_job = self._safe_after(100, self._poll_timing)
 
     # --- THREAD-SAFE BLE CALLBACKS ---
     def _safe_after(self, delay_ms, fn, *args):
@@ -450,7 +553,10 @@ class LoginScreen(ctk.CTkFrame):
                 self.STATUS_ERR_BORDER,
                 self.STATUS_ERR_HDR,
             )
-        elif any(w in lower for w in ("authenticating", "connected", "receiving", "updating")):
+        elif any(
+            w in lower
+            for w in ("authenticating", "connected", "receiving", "updating", "replacing")
+        ):
             self._set_status(
                 message,
                 self.STATUS_BUSY_BG,
@@ -472,6 +578,7 @@ class LoginScreen(ctk.CTkFrame):
             return
 
         self._is_active = False
+        self._cancel_jobs()
         self.refresh_btn.configure(state="disabled")
 
         account = result.get("account", {})
@@ -490,7 +597,27 @@ class LoginScreen(ctk.CTkFrame):
             self.STATUS_OK_HDR,
         )
 
-        self._transition_job = self._safe_after(800, self._finish_login, result)
+        if self.is_testing:
+            timing = result.get("timing") or getattr(
+                self.controller.ble_server, "last_timing", None
+            )
+            if timing:
+                trial = timing.get("trial", 0)
+                pure_s = timing.get("pure_ble_handoff_s", 0.0)
+                rx_s = timing.get("ble_transfer_s", 0.0)
+                db_s = timing.get("prep_or_apply_s", 0.0)
+                qr_s = timing.get("qr_to_auth_s", 0.0)
+                self._set_timer_display(
+                    f"LOGIN DONE (TRIAL #{trial})  •  LOGGED TO CSV",
+                    f"BLE: {pure_s:.2f}s  |  RX: {rx_s:.2f}s  |  DB: {db_s:.2f}s  |  QR: {qr_s:.2f}s",
+                    self.STATUS_OK_BG,
+                    self.STATUS_OK_BORDER,
+                    self.STATUS_OK_HDR,
+                    self.STATUS_OK_FG,
+                )
+
+        delay_ms = 2500 if self.is_testing else 800
+        self._transition_job = self._safe_after(delay_ms, self._finish_login, result)
 
     def _finish_login(self, result):
         self._transition_job = None

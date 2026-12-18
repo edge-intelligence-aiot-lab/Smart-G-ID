@@ -19,6 +19,9 @@ from screens.calibration_screen import CalibrationScreen
 from screens.sync_qr_screen import SyncQrScreen
 from ble_sync_server import BleSyncServer
 
+# Set to False for production to hide on-screen testing/timing UI add-ons
+TESTING = True
+
 ENABLE_SCALE_TEST_SCREEN = getattr(config, "ENABLE_SCALE_TEST_SCREEN", False)
 if ENABLE_SCALE_TEST_SCREEN:
     from screens.scale_test_screen import ScaleTestScreen
@@ -29,6 +32,8 @@ ctk.set_appearance_mode("Light")
 class SmartScaleApp(ctk.CTk):
     def __init__(self):
         super().__init__()
+        self.testing = TESTING
+
         self.geometry("1024x600+0+0")
         self.title("Smart G-ID Kiosk")
         self.configure(fg_color=BG_LIGHT)
@@ -49,7 +54,7 @@ class SmartScaleApp(ctk.CTk):
         self.reset_current_data()
 
         # Start BLE GATT sync/login server in background daemon thread
-        self.ble_server = BleSyncServer(db_path=self.db_path)
+        self.ble_server = BleSyncServer(db_path=self.db_path, testing=self.testing)
         self.ble_server.start()
 
         self.container = ctk.CTkFrame(self, fg_color="transparent")

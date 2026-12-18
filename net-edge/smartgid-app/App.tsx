@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   FlatList,
   Image,
   Platform,
@@ -293,6 +294,18 @@ function InventoryScreen() {
     [goats, selectedRfid]
   );
 
+  const unsyncedGoatCount = useMemo(
+    () => goats.filter((g) => g.sync_status !== true).length,
+    [goats]
+  );
+
+  // Close stale detail selection if a goat is removed after cloud reconciliation
+  useEffect(() => {
+    if (selectedRfid && !goats.some((g) => g.RFID_TagID === selectedRfid)) {
+      setSelectedRfid(null);
+    }
+  }, [goats, selectedRfid]);
+
   // Durable logout guard backed directly by AsyncStorage sync queue
   useEffect(() => {
     if (!farmerId) return;
@@ -310,6 +323,8 @@ function InventoryScreen() {
       setNeedsReauth(result.needsReauth);
       if (result.error) {
         setErrorBanner(result.error);
+      } else {
+        setErrorBanner(null);
       }
     } finally {
       setIsSyncingCloud(false);
@@ -356,13 +371,13 @@ function InventoryScreen() {
     [farmerId]
   );
 
-  // 1. Hydrate local farmer inventory & queue immediately on mount (zero network needed)
+  // 1. Hydrate local farmer inventory as unverified on startup/reload until confirmed against DB
   useEffect(() => {
     if (!farmerId) return;
     let active = true;
 
     Promise.all([
-      loadLocalGoats(farmerId),
+      loadLocalGoats(farmerId, { markUnverified: true }),
       getPendingSyncCount(farmerId),
       getLastSuccessfulSync(farmerId),
     ]).then(([local, pending, lastSync]) => {
@@ -400,6 +415,24 @@ function InventoryScreen() {
 
     return () => unsubscribe();
   }, [farmerId, runCloudSync, refreshProfile]);
+
+  // 3. Re-verify against Firestore automatically when returning to the app
+  useEffect(() => {
+    if (!farmerId) return;
+
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') return;
+      NetInfo.fetch().then((netState) => {
+        const online = hasRealInternet(netState);
+        setIsOnline(online);
+        if (online) {
+          runCloudSync();
+        }
+      });
+    });
+
+    return () => subscription.remove();
+  }, [farmerId, runCloudSync]);
 
   const handlePullRefresh = async () => {
     setRefreshing(true);
@@ -542,11 +575,20 @@ function InventoryScreen() {
     }
   };
 
+  const syncSummaryLabel =
+    pendingCount > 0
+      ? `${pendingCount} pending`
+      : unsyncedGoatCount > 0
+      ? `${unsyncedGoatCount} not synced`
+      : 'All synced';
+
+  const hasUnsyncedNotice = pendingCount > 0 || unsyncedGoatCount > 0;
+
   const renderGoatCard = ({ item }: { item: GoatProfile }) => {
     const displayTitle = item.GoatName || item.Breed || 'Unnamed Goat';
     const imageUri = resolveGoatImageUri(item);
+    // Green "Synced" only when confirmed matching live database; yellow "Not Synced" otherwise
     const isSynced = item.sync_status === true;
-    const isFailed = !isSynced && item.queueStatus === 'failed';
     const rfidText = String(item.RFID_TagID || 'Unknown').trim();
 
     const breed = String(item.Breed || 'Unknown Breed').trim();
@@ -603,11 +645,7 @@ function InventoryScreen() {
           <View
             style={[
               styles.cardSyncPill,
-              isSynced
-                ? styles.cardSyncDone
-                : isFailed
-                ? styles.cardSyncFailed
-                : styles.cardSyncPending,
+              isSynced ? styles.cardSyncDone : styles.cardSyncPending,
             ]}
           >
             <Text
@@ -615,12 +653,10 @@ function InventoryScreen() {
                 styles.cardSyncPillText,
                 isSynced
                   ? styles.cardSyncPillTextDone
-                  : isFailed
-                  ? styles.cardSyncPillTextFailed
                   : styles.cardSyncPillTextPending,
               ]}
             >
-              {isSynced ? 'Synced' : isFailed ? 'Failed' : 'Pending'}
+              {isSynced ? 'Synced' : 'Not Synced'}
             </Text>
           </View>
         </View>
@@ -728,14 +764,14 @@ function InventoryScreen() {
             <Text
               style={[
                 styles.pendingText,
-                pendingCount > 0 && styles.pendingTextHighlight,
+                hasUnsyncedNotice && styles.pendingTextHighlight,
               ]}
             >
-              {pendingCount} pending
+              {syncSummaryLabel}
             </Text>
           </View>
           <Text style={styles.lastSyncText}>
-            Last cloud sync: {formatSyncTimestamp(lastSyncedAt)}
+            Last DB verify: {formatSyncTimestamp(lastSyncedAt)}
           </Text>
         </View>
 
@@ -1200,10 +1236,6 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.noticeBg,
     borderColor: COLORS.noticeBorder,
   },
-  cardSyncFailed: {
-    backgroundColor: COLORS.errorBg,
-    borderColor: COLORS.errorBorder,
-  },
   cardSyncDone: {
     backgroundColor: COLORS.weightBg,
     borderColor: COLORS.weightBorder,
@@ -1214,9 +1246,6 @@ const styles = StyleSheet.create({
   },
   cardSyncPillTextPending: {
     color: COLORS.noticeLabel,
-  },
-  cardSyncPillTextFailed: {
-    color: COLORS.errorText,
   },
   cardSyncPillTextDone: {
     color: COLORS.weightValue,

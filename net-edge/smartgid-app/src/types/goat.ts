@@ -50,7 +50,7 @@ export interface LivestockProfile {
   Birthdate?: string; // ISO 8601 string or YYYY-MM-DD
   ImageFile: string; // Base64 Data URI (Spark tier) or Firebase Storage URL
   DateRecorded: string; // Timestamp of scale reading (ISO 8601)
-  sync_status: boolean; // true = synced to cloud, false = pending offline sync
+  sync_status: boolean; // true = confirmed matching live database, false = not synced
   lastSyncedAt?: string;
   DeviceID?: string; // ESP32-S3, Raspberry Pi Node ID, or NET-EDGE-APP
   HealthNotes?: string;
@@ -95,9 +95,9 @@ export interface GoatRecordUpsertInput {
 
 /**
  * Mobile app inventory record (stored in AsyncStorage).
- * Extends the canonical Firestore LivestockProfile with local-only offline
- * and marketplace mirror fields that MUST be stripped before writing to
- * Livestock_Profiles.
+ * Extends the canonical Firestore LivestockProfile with local-only offline,
+ * database-verification, and marketplace mirror fields that MUST be stripped
+ * before writing to Livestock_Profiles.
  */
 export interface GoatProfile extends LivestockProfile {
   /** Local-only base64/data-URI/file-URI images waiting for cloud sync */
@@ -113,6 +113,12 @@ export interface GoatProfile extends LivestockProfile {
   listedDate?: string;
   /** True when local price/status edits are waiting to sync to Marketplace_Listings */
   listingSyncPending?: boolean;
+  /** True when no Marketplace_Listings/{ListingID} document exists in Firestore */
+  listingMissingInCloud?: boolean;
+  /** ISO timestamp when this record was last verified field-for-field against Firestore */
+  lastVerifiedAt?: string;
+  /** Human-readable reasons why this record is currently marked Not Synced */
+  syncMismatchReasons?: string[];
 }
 
 /**
@@ -157,6 +163,8 @@ export interface EdgeBleGoatRecord {
   synced?: boolean;
   sync_status?: boolean;
   lastSyncedAt?: string;
+  lastVerifiedAt?: string;
+  syncMismatchReasons?: string[];
   updatedAt?: string;
   listingId?: string;
   ListingID?: string;
@@ -167,6 +175,7 @@ export interface EdgeBleGoatRecord {
   listedDate?: unknown;
   ListedDate?: unknown;
   listingSyncPending?: boolean;
+  listingMissingInCloud?: boolean;
   [key: string]: unknown;
 }
 
@@ -203,6 +212,8 @@ export interface SyncQueueItem {
   lastError?: string;
   /** True when this queue entry represents a brand-new goat created in Net-edge */
   isCreate?: boolean;
+  /** True once Livestock_Profiles/{RFID_TagID} has been written to Firestore (prevents resurrecting deleted docs on retry) */
+  profileUploaded?: boolean;
   /** True when this operation should write a weight telemetry_logs entry */
   recordTelemetry?: boolean;
   /** True when this operation carries explicit Price/Status values for Marketplace_Listings */

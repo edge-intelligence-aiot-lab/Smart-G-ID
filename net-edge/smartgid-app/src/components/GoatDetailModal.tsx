@@ -82,6 +82,7 @@ const COLORS = {
   noticeBg: '#FFFBEB',
   noticeBorder: '#F59E0B',
   noticeLabel: '#B45309',
+  noticeText: '#78350F',
 
   soldBg: '#E2E8F0',
   soldBorder: '#64748B',
@@ -588,7 +589,7 @@ export function GoatDetailModal({
         );
       }
       setPriceInput(formatPriceInputValue(parsed.value));
-      setListingSavedNote('Listing updated.');
+      setListingSavedNote('Listing saved.');
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Could not save marketplace listing.';
@@ -652,7 +653,7 @@ export function GoatDetailModal({
         setIsEditingProfile(false);
         setPriceInput(formatPriceInputValue(parsedPrice.value));
         setStatusDraft(formStatusDraft);
-        setProfileSavedNote('Changes saved locally and queued for sync.');
+        setProfileSavedNote('Changes saved.');
       }
     } catch (err) {
       const message =
@@ -700,33 +701,29 @@ export function GoatDetailModal({
 
   const parsedInlineDraft = parseDraftDecimal(priceInput);
   const hasListingChanges =
+    Boolean(goat?.listingMissingInCloud) ||
     !parsedInlineDraft.valid ||
     Math.abs(parsedInlineDraft.value - savedPrice) > 0.001 ||
     statusDraft !== savedStatus;
 
-  const syncBadge = goat?.sync_status
+  // Database-verified Sync Badge: Green "Synced" only when confirmed matching DB, otherwise Yellow "Not Synced"
+  const isConfirmedSynced = goat?.sync_status === true;
+  const syncBadge = isConfirmedSynced
     ? {
         label: 'Synced',
         pillStyle: styles.syncPillSynced,
         textStyle: styles.syncPillTextSynced,
       }
-    : goat?.queueStatus === 'failed'
-    ? {
-        label: 'Sync Failed',
-        pillStyle: styles.syncPillFailed,
-        textStyle: styles.syncPillTextFailed,
-      }
-    : goat?.queueStatus === 'syncing'
-    ? {
-        label: 'Syncing...',
-        pillStyle: styles.syncPillSyncing,
-        textStyle: styles.syncPillTextSyncing,
-      }
     : {
-        label: 'Pending Sync',
+        label: 'Not Synced',
         pillStyle: styles.syncPillPending,
         textStyle: styles.syncPillTextPending,
       };
+
+  const mismatchReasons =
+    !isConfirmedSynced && Array.isArray(goat?.syncMismatchReasons)
+      ? goat.syncMismatchReasons.filter(Boolean)
+      : [];
 
   const listingStatusPillStyle =
     savedStatus === 'Available'
@@ -759,13 +756,11 @@ export function GoatDetailModal({
           ? [{ key: 'DeviceID', label: 'Device ID', value: goat.DeviceID, mono: true }]
           : []),
         {
-          key: 'lastSyncedAt',
-          label: 'Last Synced',
-          value: goat.lastSyncedAt
-            ? formatDateTime(goat.lastSyncedAt)
-            : goat.sync_status
-            ? 'Synced'
-            : 'Waiting for connection',
+          key: 'lastVerifiedAt',
+          label: 'DB Verified',
+          value: isConfirmedSynced
+            ? formatDateTime(goat.lastVerifiedAt ?? goat.lastSyncedAt)
+            : 'Not confirmed',
         },
       ]
     : [];
@@ -1187,7 +1182,7 @@ export function GoatDetailModal({
                           {formatCurrencyDisplay(savedPrice)}
                         </Text>
                       </View>
-                      {goat.listingSyncPending && (
+                      {goat.listingSyncPending ? (
                         <View style={[styles.syncPill, styles.syncPillPending]}>
                           <Text
                             style={[
@@ -1195,10 +1190,21 @@ export function GoatDetailModal({
                               styles.syncPillTextPending,
                             ]}
                           >
-                            Queued
+                            Not Synced
                           </Text>
                         </View>
-                      )}
+                      ) : goat.listingMissingInCloud ? (
+                        <View style={[styles.syncPill, styles.syncPillPending]}>
+                          <Text
+                            style={[
+                              styles.syncPillText,
+                              styles.syncPillTextPending,
+                            ]}
+                          >
+                            Not in DB
+                          </Text>
+                        </View>
+                      ) : null}
                     </View>
 
                     {canInlineSaveListing && (
@@ -1348,7 +1354,7 @@ export function GoatDetailModal({
                         </View>
                       </View>
 
-                      {/* Dedicated Cloud Sync Status Row */}
+                      {/* Dedicated Database-Verified Sync Status Row */}
                       <View style={styles.metaRow}>
                         <Text style={styles.metaKey}>Sync Status</Text>
                         <View style={[styles.syncPill, syncBadge.pillStyle]}>
@@ -1377,6 +1383,17 @@ export function GoatDetailModal({
                         </View>
                       ))}
                     </View>
+
+                    {mismatchReasons.length > 0 && (
+                      <View style={styles.syncMismatchBox}>
+                        <Text style={styles.syncMismatchLabel}>
+                          DATABASE VERIFICATION
+                        </Text>
+                        <Text style={styles.syncMismatchBody}>
+                          {mismatchReasons.join(' • ')}
+                        </Text>
+                      </View>
+                    )}
 
                     {Boolean(healthNotes) && (
                       <View style={styles.healthBox}>
@@ -1944,19 +1961,27 @@ const styles = StyleSheet.create({
   syncPillTextPending: {
     color: COLORS.noticeLabel,
   },
-  syncPillSyncing: {
-    backgroundColor: COLORS.brandTealSoft,
-    borderColor: COLORS.brandTealBorder,
+  syncMismatchBox: {
+    marginTop: 12,
+    backgroundColor: COLORS.noticeBg,
+    borderWidth: 1,
+    borderColor: COLORS.noticeBorder,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
-  syncPillTextSyncing: {
-    color: COLORS.brandTealHover,
+  syncMismatchLabel: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    color: COLORS.noticeLabel,
+    marginBottom: 4,
   },
-  syncPillFailed: {
-    backgroundColor: COLORS.errorBg,
-    borderColor: COLORS.errorBorder,
-  },
-  syncPillTextFailed: {
-    color: COLORS.errorText,
+  syncMismatchBody: {
+    fontSize: 12.5,
+    color: COLORS.noticeText,
+    fontWeight: '600',
+    lineHeight: 18,
   },
   healthBox: {
     marginTop: 12,

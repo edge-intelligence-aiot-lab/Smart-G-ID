@@ -2,12 +2,15 @@
 import os
 import io
 import re
+import csv
 import json
+import time
 import shutil
 import base64
 import secrets
 import tempfile
 import threading
+from datetime import datetime
 from PIL import Image
 
 import dbus
@@ -44,6 +47,7 @@ MAX_LOGIN_PAYLOAD_BYTES = 15 * 1024 * 1024  # 15 MB safety cap for inbound login
 POST_COMPLETE_TEARDOWN_MS = 800  # Grace window so phone receives LOGIN_OK before disconnect
 OWNER_META_FILE = ".inventory_owner.json"
 EOF_MARKER = b"__EOF__"
+TIMING_CSV_FILENAME = "ble_handoff_timing.csv"
 
 
 class InvalidArgsException(dbus.exceptions.DBusException):
@@ -244,8 +248,13 @@ class SyncAdvertisement(dbus.service.Object):
 
 
 class BleSyncServer:
-    def __init__(self, db_path):
+    def __init__(self, db_path, testing=False, log_csv=True):
         self.db_path = db_path
+        self.testing = bool(testing)
+        self.log_csv = bool(log_csv)
+        base_dir = os.path.dirname(os.path.abspath(db_path)) or os.getcwd()
+        self.timing_csv_path = os.path.join(base_dir, TIMING_CSV_FILENAME)
+
         self.adapter_mac = None
         self.last_error = None
         self.active_account = None
@@ -279,6 +288,12 @@ class BleSyncServer:
 
         self._login_buffer = bytearray()
         self._login_last_kb = 0
+
+        # Handoff timing telemetry (thread-safe for Tkinter polling)
+        self._timing_lock = threading.Lock()
+        self._timing = {}
+        self.last_timing = None
+        self._trial_counter = 0
 
     def start(self):
         """Starts the idle GLib D-Bus thread (no BLE server or advertising until a session starts)."""
@@ -350,6 +365,181 @@ class BleSyncServer:
                 return path
         return None
 
+    # --- HANDOFF TIMING TELEMETRY (Thread-safe for UI & CSV) ---
+    def _reset_timing(self, mode):
+        now = time.perf_counter()
+        with self._timing_lock:
+            self._timing = {
+                "active": True,
+                "mode": mode,
+                "phase": "starting_ble",
+                "session_start": now,
+                "adv_ready": None,
+                "auth_start": None,
+                "prep_done": None,
+                "transfer_start": None,
+                "transfer_end": None,
+                "apply_done": None,
+                "goats": 0,
+                "payload_bytes": 0,
+                "chunks": 0,
+            }
+
+    def _reset_transfer_timing(self):
+        """Resets transfer metrics after a mid-session disconnect so a retry is timed cleanly."""
+        with self._timing_lock:
+            if not self._timing:
+                return
+            self._timing["phase"] = "waiting_scan"
+            self._timing["auth_start"] = None
+            self._timing["prep_done"] = None
+            self._timing["transfer_start"] = None
+            self._timing["transfer_end"] = None
+            self._timing["apply_done"] = None
+            self._timing["goats"] = 0
+            self._timing["payload_bytes"] = 0
+            self._timing["chunks"] = 0
+
+    def _clear_active_timing(self):
+        with self._timing_lock:
+            self._timing = {}
+
+    def get_timing_snapshot(self):
+        """Returns a live thread-safe timing snapshot for Tkinter testing UI."""
+        now = time.perf_counter()
+        with self._timing_lock:
+            t = dict(self._timing)
+            last = dict(self.last_timing) if self.last_timing else None
+
+        if not t or not t.get("active"):
+            return {
+                "active": False,
+                "mode": None,
+                "phase": "idle",
+                "session_elapsed_s": 0.0,
+                "handoff_elapsed_s": 0.0,
+                "last_timing": last,
+            }
+
+        session_start = t.get("session_start") or now
+        auth_start = t.get("auth_start")
+        return {
+            "active": True,
+            "mode": t.get("mode"),
+            "phase": t.get("phase", "waiting_scan"),
+            "session_elapsed_s": max(0.0, now - session_start),
+            "handoff_elapsed_s": max(0.0, now - auth_start) if auth_start else 0.0,
+            "chunks": t.get("chunks", 0),
+            "payload_bytes": t.get("payload_bytes", 0),
+            "last_timing": last,
+        }
+
+    def _finalize_timing(self, mode, goats=None, payload_bytes=None, chunks=None):
+        now = time.perf_counter()
+        with self._timing_lock:
+            t = dict(self._timing)
+            self._timing = {}
+
+        session_start = t.get("session_start") or now
+        adv_ready = t.get("adv_ready") or session_start
+        auth_start = t.get("auth_start") or now
+        prep_done = t.get("prep_done")
+        transfer_start = t.get("transfer_start") or auth_start
+        transfer_end = t.get("transfer_end") or now
+        apply_done = t.get("apply_done")
+
+        final_goats = t.get("goats", 0) if goats is None else int(goats)
+        final_bytes = t.get("payload_bytes", 0) if payload_bytes is None else int(payload_bytes)
+        final_chunks = t.get("chunks", 0) if chunks is None else int(chunks)
+
+        ble_setup_s = max(0.0, adv_ready - session_start)
+        qr_to_auth_s = max(0.0, auth_start - adv_ready)
+        ble_transfer_s = max(0.0, transfer_end - transfer_start)
+        pure_ble_handoff_s = max(0.0, now - auth_start)
+        total_session_s = max(0.0, now - session_start)
+
+        if mode == "sync":
+            prep_or_apply_s = max(0.0, (prep_done - auth_start) if prep_done else 0.0)
+            ack_wait_s = max(0.0, now - transfer_end)
+        else:
+            prep_or_apply_s = max(0.0, ((apply_done or now) - transfer_end))
+            ack_wait_s = 0.0
+
+        throughput_kbps = (
+            (final_bytes / 1024.0) / ble_transfer_s
+            if ble_transfer_s > 0.0001 and final_bytes > 0
+            else 0.0
+        )
+
+        self._trial_counter += 1
+        summary = {
+            "trial": self._trial_counter,
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "mode": mode,
+            "goats": final_goats,
+            "payload_bytes": final_bytes,
+            "chunks": final_chunks,
+            "ble_setup_s": round(ble_setup_s, 3),
+            "qr_to_auth_s": round(qr_to_auth_s, 3),
+            "prep_or_apply_s": round(prep_or_apply_s, 3),
+            "ble_transfer_s": round(ble_transfer_s, 3),
+            "ack_wait_s": round(ack_wait_s, 3),
+            "pure_ble_handoff_s": round(pure_ble_handoff_s, 3),
+            "total_session_s": round(total_session_s, 3),
+            "throughput_kbps": round(throughput_kbps, 2),
+        }
+
+        with self._timing_lock:
+            self.last_timing = dict(summary)
+
+        if self.testing:
+            stage_label = "Payload Build" if mode == "sync" else "DB Apply"
+            print(
+                f"\n[BLE TIMING] Trial #{summary['trial']} ({mode.upper()}) — {summary['timestamp']}\n"
+                f"  QR Ready -> Auth (Scan+Conn): {summary['qr_to_auth_s']:.3f} s\n"
+                f"  {stage_label:<28}: {summary['prep_or_apply_s']:.3f} s\n"
+                f"  BLE Transfer ({final_chunks} chunks, {final_bytes/1024:.1f} KB): "
+                f"{summary['ble_transfer_s']:.3f} s ({summary['throughput_kbps']:.2f} KB/s)\n"
+                f"  ACK Wait                    : {summary['ack_wait_s']:.3f} s\n"
+                f"  Pure BLE Handoff (Auth->End): {summary['pure_ble_handoff_s']:.3f} s\n"
+                f"  Total Session (QR->End)     : {summary['total_session_s']:.3f} s "
+                f"| Goats: {final_goats}\n"
+            )
+            if self.log_csv:
+                self._append_timing_csv(summary)
+
+        return summary
+
+    def _append_timing_csv(self, summary):
+        fieldnames = [
+            "trial",
+            "timestamp",
+            "mode",
+            "goats",
+            "payload_bytes",
+            "chunks",
+            "ble_setup_s",
+            "qr_to_auth_s",
+            "prep_or_apply_s",
+            "ble_transfer_s",
+            "ack_wait_s",
+            "pure_ble_handoff_s",
+            "total_session_s",
+            "throughput_kbps",
+        ]
+        try:
+            write_header = (
+                not os.path.exists(self.timing_csv_path)
+                or os.path.getsize(self.timing_csv_path) == 0
+            )
+            with open(self.timing_csv_path, "a", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                if write_header:
+                    writer.writeheader()
+                writer.writerow(summary)
+        except Exception as e:
+            print(f"[BLE TIMING] Failed to write CSV log: {e}")
+
     # --- PUBLIC SESSION CONTROLS (Thread-safe from Tkinter) ---
     def start_sync_session(self, status_callback=None, complete_callback=None):
         """Starts an on-demand Pi-to-Phone sync QR session."""
@@ -364,6 +554,7 @@ class BleSyncServer:
             return None
 
         token = secrets.token_urlsafe(16)
+        self._reset_timing(mode)
 
         def _begin():
             self._cancel_teardown_timer()
@@ -391,6 +582,7 @@ class BleSyncServer:
 
     def stop_sync_session(self):
         """Invalidates the active session and shuts down BLE server, advertising, and links."""
+        self._clear_active_timing()
         if not self._mainloop:
             return
 
@@ -420,6 +612,7 @@ class BleSyncServer:
 
     def shutdown(self):
         """Tears down BLE and exits the GLib MainLoop cleanly on app close."""
+        self._clear_active_timing()
         if not self._mainloop:
             return
 
@@ -491,10 +684,18 @@ class BleSyncServer:
         self._set_error(f"GATT register failed: {err}")
         self._notify_status(f"BLE Error: {err}")
 
+    def _mark_adv_ready(self):
+        now = time.perf_counter()
+        with self._timing_lock:
+            if self._timing and self._timing.get("adv_ready") is None:
+                self._timing["adv_ready"] = now
+                self._timing["phase"] = "waiting_scan"
+
     def _register_advertisement(self, session_id):
         if not self._ad_manager:
             return
         if self._is_advertising:
+            self._mark_adv_ready()
             self._notify_status("Waiting for phone scan...")
             return
         if self._adv_registering:
@@ -513,6 +714,7 @@ class BleSyncServer:
         self._is_advertising = True
         if self._session_id == session_id and self._active_token:
             print(f"[BLE] Advertising started (mode={self._session_mode}).")
+            self._mark_adv_ready()
             self._notify_status("Waiting for phone scan...")
         else:
             self._teardown_ble_now()
@@ -523,6 +725,7 @@ class BleSyncServer:
         if "AlreadyExists" in err_text:
             self._is_advertising = True
             if self._session_id == session_id and self._active_token:
+                self._mark_adv_ready()
                 self._notify_status("Waiting for phone scan...")
             else:
                 self._teardown_ble_now()
@@ -589,6 +792,7 @@ class BleSyncServer:
             self._authenticated = False
             self._login_buffer.clear()
             self._login_last_kb = 0
+            self._reset_transfer_timing()
             print("[BLE] Client disconnected mid-session; waiting for phone retry.")
             self._notify_status("Phone disconnected — Waiting for scan...")
 
@@ -647,10 +851,16 @@ class BleSyncServer:
             self._notify_status("Invalid token — Waiting for phone scan...")
             return
 
+        auth_ts = time.perf_counter()
         self._authenticated = True
         self._transfer_id += 1
         current_session = self._session_id
         current_transfer = self._transfer_id
+
+        with self._timing_lock:
+            if self._timing:
+                self._timing["auth_start"] = auth_ts
+                self._timing["phase"] = "authenticated"
 
         # --- LOGIN MODE (Phone -> Pi) ---
         if self._session_mode == "login":
@@ -671,6 +881,15 @@ class BleSyncServer:
         json_bytes = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         chunks = [json_bytes[i : i + CHUNK_SIZE] for i in range(0, len(json_bytes), CHUNK_SIZE)]
         chunks.append(EOF_MARKER)
+
+        prep_ts = time.perf_counter()
+        with self._timing_lock:
+            if self._timing:
+                self._timing["prep_done"] = prep_ts
+                self._timing["goats"] = goat_count
+                self._timing["payload_bytes"] = len(json_bytes)
+                self._timing["chunks"] = len(chunks) - 1
+                self._timing["phase"] = "streaming"
 
         print(f"[BLE] Streaming {len(json_bytes)} bytes in {len(chunks) - 1} chunks + __EOF__...")
         self._stream_chunks(chunks, current_session, current_transfer, goat_count)
@@ -713,11 +932,18 @@ class BleSyncServer:
                     return True
                 print("[BLE] Client is not subscribed to DATA_CHAR_UUID. Aborting transfer.")
                 self._authenticated = False
+                self._reset_transfer_timing()
                 self._notify_status("Phone disconnected — Waiting for scan...")
                 return False
 
             idx = state["index"]
             if idx < len(chunks):
+                if idx == 0:
+                    start_ts = time.perf_counter()
+                    with self._timing_lock:
+                        if self._timing:
+                            self._timing["transfer_start"] = start_ts
+
                 self._data_char.send_chunk(chunks[idx])
                 state["index"] += 1
 
@@ -731,6 +957,12 @@ class BleSyncServer:
                         )
                 return True  # Continue sending next chunk after CHUNK_DELAY_MS
 
+            end_ts = time.perf_counter()
+            with self._timing_lock:
+                if self._timing:
+                    self._timing["transfer_end"] = end_ts
+                    self._timing["phase"] = "waiting_ack"
+
             print("[BLE] Transfer complete (__EOF__ sent). Waiting for ACK...")
             self._notify_status("Waiting for mobile confirmation...")
             return False
@@ -743,6 +975,7 @@ class BleSyncServer:
 
         if msg == "ACK":
             print("[BLE] ACK received! Closing sync session and shutting down BLE.")
+            self._finalize_timing("sync")
             callback = self._complete_callback
             self._session_id += 1
             self._transfer_id += 1
@@ -762,6 +995,15 @@ class BleSyncServer:
             print("[BLE] Ignored LOGIN write (not in authenticated login session).")
             return
 
+        now = time.perf_counter()
+        with self._timing_lock:
+            if self._timing:
+                if self._timing.get("transfer_start") is None:
+                    self._timing["transfer_start"] = now
+                    self._timing["phase"] = "receiving"
+                self._timing["chunks"] = self._timing.get("chunks", 0) + 1
+                self._timing["payload_bytes"] = len(self._login_buffer) + len(chunk_bytes)
+
         if len(self._login_buffer) + len(chunk_bytes) > MAX_LOGIN_PAYLOAD_BYTES:
             print("[BLE] Login payload exceeded size limit. Resetting buffer.")
             self._login_buffer.clear()
@@ -778,9 +1020,15 @@ class BleSyncServer:
         search_start = max(0, prev_len - len(EOF_MARKER))
         eof_index = self._login_buffer.find(EOF_MARKER, search_start)
         if eof_index != -1:
+            eof_ts = time.perf_counter()
             raw_payload = bytes(self._login_buffer[:eof_index])
             self._login_buffer.clear()
             self._login_last_kb = 0
+            with self._timing_lock:
+                if self._timing:
+                    self._timing["transfer_end"] = eof_ts
+                    self._timing["payload_bytes"] = len(raw_payload)
+                    self._timing["phase"] = "applying"
             self._finalize_login(raw_payload)
             return
 
@@ -809,6 +1057,11 @@ class BleSyncServer:
             account_changed, synced_count = self._replace_local_inventory(account, goats)
             self.active_account = account
 
+            apply_ts = time.perf_counter()
+            with self._timing_lock:
+                if self._timing:
+                    self._timing["apply_done"] = apply_ts
+
             print(
                 f"[BLE] Login complete for {account.get('name', account.get('id'))} "
                 f"(accountChanged={account_changed}, goats={synced_count})."
@@ -817,6 +1070,10 @@ class BleSyncServer:
             # Notify phone before disconnecting and shutting down the GATT server
             if self._data_char.notifying:
                 self._data_char.send_chunk(b"LOGIN_OK")
+
+            timing_summary = self._finalize_timing(
+                "login", goats=synced_count, payload_bytes=len(raw_payload)
+            )
 
             callback = self._complete_callback
             self._session_id += 1
@@ -842,6 +1099,7 @@ class BleSyncServer:
                         "goats": goats,
                         "accountChanged": account_changed,
                         "syncedCount": synced_count,
+                        "timing": timing_summary,
                     }
                 )
 
