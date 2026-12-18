@@ -29,10 +29,14 @@ ctk.set_appearance_mode("Light")
 class SmartScaleApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.geometry("1024x600")
-        self.title("")
+        self.geometry("1024x600+0+0")
+        self.title("Smart G-ID Kiosk")
         self.configure(fg_color=BG_LIGHT)
-        self.attributes("-fullscreen", True)
+
+        # Defer fullscreen until the window is mapped so the desktop hides the taskbar
+        self.bind("<F11>", lambda e: self._enforce_fullscreen(toggle=True))
+        self.after(250, self._enforce_fullscreen)
+        self.after(1200, self._enforce_fullscreen)
 
         self.db_path = os.path.join(os.getcwd(), "Goat_Database")
         os.makedirs(self.db_path, exist_ok=True)
@@ -83,6 +87,16 @@ class SmartScaleApp(ctk.CTk):
         self.after(100, self.poll_serial)
         # Send saved calibration factor to ESP32 shortly after boot
         self.after(2000, self.sync_calibration_to_esp32)
+
+    def _enforce_fullscreen(self, toggle=False):
+        self.update_idletasks()
+        if toggle:
+            is_full = bool(self.attributes("-fullscreen"))
+            self.attributes("-fullscreen", not is_full)
+        else:
+            self.attributes("-fullscreen", True)
+            self.lift()
+            self.focus_force()
 
     def load_calibration_factor(self):
         if os.path.exists(self.config_file):
