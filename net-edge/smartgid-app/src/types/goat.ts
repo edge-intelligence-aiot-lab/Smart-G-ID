@@ -1,4 +1,5 @@
 // smartgid-app/src/types/goat.ts
+
 export type CameraAngle = 'Face' | 'LeftSide' | 'RightSide' | 'Rear';
 
 export const CAMERA_ANGLE_ORDER: CameraAngle[] = [
@@ -8,39 +9,206 @@ export const CAMERA_ANGLE_ORDER: CameraAngle[] = [
   'Rear',
 ];
 
+export type GoatSex = 'Male' | 'Female' | 'Buck' | 'Doe' | 'Wether';
+
+export const GOAT_SEX_OPTIONS: readonly GoatSex[] = [
+  'Male',
+  'Female',
+  'Buck',
+  'Doe',
+  'Wether',
+] as const;
+
+export type MarketplaceStatus = 'Available' | 'Sold' | 'Pending';
+
+export const MARKETPLACE_STATUS_OPTIONS: readonly MarketplaceStatus[] = [
+  'Available',
+  'Pending',
+  'Sold',
+] as const;
+
 export type RecordSyncStatus = 'pending' | 'syncing' | 'synced' | 'failed';
 
-export interface GoatProfile {
-  id: string; // RFID tag ID
-  recordId?: string; // Client-generated UUID of latest scan record
-  userId?: string; // Firebase UID / FarmerID of operator
-  FarmerID?: string; // Matches cloud-edge Farmers/{uid} key
+export type SyncQueueOperation =
+  | 'ble_ingest'
+  | 'profile_upsert'
+  | 'listing_update';
+
+export type ClearableProfileField = 'Birthdate' | 'HealthNotes';
+
+/**
+ * Canonical Firestore document contract for Livestock_Profiles/{RFID_TagID}
+ * (matches cloud-edge database.ts).
+ */
+export interface LivestockProfile {
+  RFID_TagID: string; // Primary Key / Firestore Document ID
+  FarmerID: string;
+  GoatName: string;
+  Breed: string;
+  Weight: number; // in kilograms (kg)
+  Sex: GoatSex;
+  Birthdate?: string; // ISO 8601 string or YYYY-MM-DD
+  ImageFile: string; // Base64 Data URI (Spark tier) or Firebase Storage URL
+  DateRecorded: string; // Timestamp of scale reading (ISO 8601)
+  sync_status: boolean; // true = synced to cloud, false = pending offline sync
+  lastSyncedAt?: string;
+  DeviceID?: string; // ESP32-S3, Raspberry Pi Node ID, or NET-EDGE-APP
+  HealthNotes?: string;
+  GalleryImages?: string[]; // Multi-angle gallery images (ordered by CAMERA_ANGLE_ORDER)
+}
+
+/**
+ * Canonical Firestore document contract for Marketplace_Listings/{ListingID}
+ * (matches cloud-edge database.ts).
+ */
+export interface MarketplaceListing {
+  ListingID: string;
+  RFID_TagID: string;
+  Price: number;
+  Status: MarketplaceStatus;
+  ListedDate?: string;
+}
+
+/**
+ * Editable marketplace listing fields submitted from GoatDetailModal.
+ */
+export interface MarketplaceListingUpdateInput {
+  price: number;
+  status: MarketplaceStatus;
+}
+
+/**
+ * Unified create/edit payload submitted from Net-edge for both
+ * Livestock_Profiles and Marketplace_Listings.
+ */
+export interface GoatRecordUpsertInput {
+  RFID_TagID: string;
+  GoatName: string;
+  Breed: string;
+  Weight: number;
+  Sex: GoatSex;
+  Birthdate?: string;
+  HealthNotes?: string;
+  price: number;
+  marketplaceStatus: MarketplaceStatus;
+}
+
+/**
+ * Mobile app inventory record (stored in AsyncStorage).
+ * Extends the canonical Firestore LivestockProfile with local-only offline
+ * and marketplace mirror fields that MUST be stripped before writing to
+ * Livestock_Profiles.
+ */
+export interface GoatProfile extends LivestockProfile {
+  /** Local-only base64/data-URI/file-URI images waiting for cloud sync */
+  localImages?: Partial<Record<CameraAngle, string>>;
+  /** Local-only fine-grained queue status for retry handling */
+  queueStatus?: RecordSyncStatus;
+  /** Local-only client UUID for queue tracking / debugging */
+  recordId?: string;
+  /** Local-only mirror of Marketplace_Listings/{ListingID} */
+  listingId?: string;
+  price?: number;
+  marketplaceStatus?: MarketplaceStatus;
+  listedDate?: string;
+  /** True when local price/status edits are waiting to sync to Marketplace_Listings */
+  listingSyncPending?: boolean;
+}
+
+/**
+ * Raw goat payload received from the Raspberry Pi 5 kiosk over BLE
+ * (and legacy/cached AsyncStorage records prior to normalization).
+ */
+export interface EdgeBleGoatRecord {
+  id?: string;
+  rfid?: string;
+  RFID_TagID?: string;
+  FarmerID?: string;
+  userId?: string;
   name?: string;
+  GoatName?: string;
   breed?: string;
-  weight?: string;
+  Breed?: string;
+  weight?: number | string;
+  Weight?: number | string;
   sex?: string;
+  gender?: string;
+  Sex?: string;
   age?: string;
+  birthdate?: string;
+  Birthdate?: string;
   health?: string;
+  HealthNotes?: string;
   dateSaved?: string;
-  collectedAt?: string; // Device UTC ISO timestamp
+  date_saved?: string;
+  DateRecorded?: string;
+  collectedAt?: string;
   imageUrl?: string;
+  ImageFile?: string;
   imageBase64?: string;
   images?: Partial<Record<CameraAngle, string>>;
+  localImages?: Partial<Record<CameraAngle, string>>;
+  GalleryImages?: string[];
   sourceDeviceId?: string;
-  updatedAt?: string;
+  DeviceID?: string;
   syncStatus?: RecordSyncStatus;
+  queueStatus?: RecordSyncStatus;
+  recordId?: string;
   synced?: boolean;
+  sync_status?: boolean;
+  lastSyncedAt?: string;
+  updatedAt?: string;
+  listingId?: string;
+  ListingID?: string;
+  price?: number | string;
+  Price?: number | string;
+  marketplaceStatus?: MarketplaceStatus | string;
+  Status?: MarketplaceStatus | string;
+  listedDate?: unknown;
+  ListedDate?: unknown;
+  listingSyncPending?: boolean;
   [key: string]: unknown;
 }
 
+export interface HardwareIngestPayload {
+  RFID_TagID: string;
+  Weight: number;
+  FarmerID: string;
+  ImageFile: string; // Raw Base64 data URI OR pre-hosted URL
+  DateRecorded?: string; // Device timestamp (for offline backfill)
+  GoatName?: string;
+  Breed?: string;
+  Sex?: GoatSex;
+  DeviceID?: string;
+}
+
+export interface IngestResponse {
+  success: boolean;
+  message: string;
+  tagId?: string;
+  dateRecorded?: string;
+  imageUrl?: string;
+  error?: string;
+}
+
 export interface SyncQueueItem {
-  recordId: string; // Client-generated UUID (Firestore document ID for idempotency)
-  userId: string; // Cached Firebase UID of logged-in farmer
+  recordId: string; // Client-generated UUID for local queue tracking
+  RFID_TagID: string; // Firestore document ID (primary key)
+  FarmerID: string; // Cached FarmerID / Firebase UID of logged-in farmer
   collectedAt: string; // Device UTC ISO timestamp
-  payload: GoatProfile; // Full end-edge goat record
+  operation?: SyncQueueOperation; // Defaults to 'ble_ingest' for backwards compatibility
+  payload: GoatProfile; // Normalized record with localImages / listing mirror
   syncStatus: RecordSyncStatus;
   attempts: number;
   lastError?: string;
+  /** True when this queue entry represents a brand-new goat created in Net-edge */
+  isCreate?: boolean;
+  /** True when this operation should write a weight telemetry_logs entry */
+  recordTelemetry?: boolean;
+  /** True when this operation carries explicit Price/Status values for Marketplace_Listings */
+  explicitListingUpdate?: boolean;
+  /** Optional profile fields explicitly cleared by the farmer (removed via deleteField) */
+  clearedFields?: ClearableProfileField[];
 }
 
 export interface SyncRunResult {

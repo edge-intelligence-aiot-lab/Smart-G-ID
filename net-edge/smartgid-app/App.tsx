@@ -1,5 +1,5 @@
 // smartgid-app/App.tsx
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -34,8 +34,16 @@ import {
   ingestBlePayloadToInventory,
   loadLocalGoats,
   syncPendingRecords,
+  updateGoatMarketplaceListing,
+  upsertGoatFromApp,
 } from './src/services/goatInventory';
-import { GoatProfile } from './src/types/goat';
+import {
+  CAMERA_ANGLE_ORDER,
+  GoatProfile,
+  GoatRecordUpsertInput,
+  MarketplaceListingUpdateInput,
+  MarketplaceStatus,
+} from './src/types/goat';
 
 // Shared High-Contrast Agri-Tech Palette (matches End-Edge kiosk screens)
 const COLORS = {
@@ -67,6 +75,10 @@ const COLORS = {
   noticeLabel: '#B45309',
   noticeText: '#78350F',
 
+  soldBg: '#E2E8F0',
+  soldBorder: '#94A3B8',
+  soldText: '#0F172A',
+
   errorBg: '#FEE2E2',
   errorBorder: '#EF4444',
   errorLabel: '#DC2626',
@@ -82,17 +94,6 @@ const MONO_FONT = Platform.select({
 const TOP_PADDING =
   Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) + 12 : 48;
 
-type GoatWithOptionalFields = GoatProfile & {
-  images?: Record<string, string | null | undefined>;
-  imageBase64?: string | null;
-  sex?: string;
-  gender?: string;
-  age?: string;
-  health?: string;
-  dateSaved?: string;
-  date_saved?: string;
-};
-
 function formatSyncTimestamp(iso: string | null): string {
   if (!iso) return 'Never';
   const date = new Date(iso);
@@ -100,10 +101,64 @@ function formatSyncTimestamp(iso: string | null): string {
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
-function formatWeight(rawWeight: unknown): string {
+function formatWeightKg(rawWeight: unknown): string {
+  if (typeof rawWeight === 'number' && Number.isFinite(rawWeight)) {
+    return `${rawWeight.toFixed(2)} kg`;
+  }
   const text = String(rawWeight ?? '').trim();
-  if (!text) return '0.0 kg';
-  return text.toLowerCase().endsWith('kg') ? text : `${text} kg`;
+  const match = text.replace(/,/g, '').match(/[-+]?\d*\.?\d+/);
+  if (match) {
+    const parsed = Number.parseFloat(match[0]);
+    if (Number.isFinite(parsed)) {
+      return `${parsed.toFixed(2)} kg`;
+    }
+  }
+  return '0.00 kg';
+}
+
+function formatCardPrice(price?: number): string {
+  if (typeof price !== 'number' || !Number.isFinite(price) || price <= 0) {
+    return 'Set price';
+  }
+  const isWhole = Math.abs(price - Math.round(price)) < 0.005;
+  return `₱${price.toLocaleString(undefined, {
+    minimumFractionDigits: isWhole ? 0 : 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+function formatAgeFromBirthdate(birthdate?: string): string {
+  if (!birthdate) return 'N/A';
+  const trimmed = birthdate.trim();
+  if (!trimmed) return 'N/A';
+
+  const ymdMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const birth = ymdMatch
+    ? new Date(Number(ymdMatch[1]), Number(ymdMatch[2]) - 1, Number(ymdMatch[3]))
+    : new Date(trimmed);
+
+  if (Number.isNaN(birth.getTime())) return 'N/A';
+
+  const now = new Date();
+  let totalMonths =
+    (now.getFullYear() - birth.getFullYear()) * 12 +
+    (now.getMonth() - birth.getMonth());
+  if (now.getDate() < birth.getDate()) {
+    totalMonths -= 1;
+  }
+
+  if (totalMonths < 0) return 'N/A';
+  if (totalMonths < 1) return '< 1 mo';
+  if (totalMonths < 12) {
+    return `${totalMonths} ${totalMonths === 1 ? 'mo' : 'mos'}`;
+  }
+
+  const years = Math.floor(totalMonths / 12);
+  const remMonths = totalMonths % 12;
+  const yearLabel = `${years} ${years === 1 ? 'yr' : 'yrs'}`;
+  return remMonths === 0
+    ? yearLabel
+    : `${yearLabel} ${remMonths} ${remMonths === 1 ? 'mo' : 'mos'}`;
 }
 
 async function uriOrBase64ToRawBase64(value?: string | null): Promise<string | null> {
@@ -139,21 +194,37 @@ async function uriOrBase64ToRawBase64(value?: string | null): Promise<string | n
   return trimmed;
 }
 
+/**
+ * Translates canonical LivestockProfile records into the BLE EdgeLoginGoat
+ * payload expected by the Raspberry Pi 5 kiosk during Phone -> Pi login.
+ */
 async function buildEdgeLoginGoats(
   localGoats: GoatProfile[]
 ): Promise<EdgeLoginGoat[]> {
   const result: EdgeLoginGoat[] = [];
 
-  for (const raw of localGoats) {
-    const goat = raw as GoatWithOptionalFields;
+  for (const goat of localGoats) {
     const encodedImages: Record<string, string> = {};
 
-    if (goat.images && typeof goat.images === 'object') {
-      for (const [angle, imgVal] of Object.entries(goat.images)) {
-        const b64 = await uriOrBase64ToRawBase64(imgVal);
-        if (b64) {
-          encodedImages[angle] = b64;
+    // Build an ordered fallback list from ImageFile + GalleryImages
+    const galleryFallback: string[] = [];
+    if (goat.ImageFile) {
+      galleryFallback.push(goat.ImageFile);
+    }
+    if (Array.isArray(goat.GalleryImages)) {
+      for (const img of goat.GalleryImages) {
+        if (img && !galleryFallback.includes(img)) {
+          galleryFallback.push(img);
         }
+      }
+    }
+
+    for (let idx = 0; idx < CAMERA_ANGLE_ORDER.length; idx++) {
+      const angle = CAMERA_ANGLE_ORDER[idx];
+      const source = goat.localImages?.[angle] ?? galleryFallback[idx];
+      const b64 = await uriOrBase64ToRawBase64(source);
+      if (b64) {
+        encodedImages[angle] = b64;
       }
     }
 
@@ -161,7 +232,7 @@ async function buildEdgeLoginGoats(
       encodedImages.Face ?? Object.values(encodedImages)[0];
 
     if (!primaryBase64) {
-      const fallbackSource = goat.imageBase64 ?? resolveGoatImageUri(raw);
+      const fallbackSource = resolveGoatImageUri(goat);
       const b64 = await uriOrBase64ToRawBase64(fallbackSource);
       if (b64) {
         primaryBase64 = b64;
@@ -170,14 +241,14 @@ async function buildEdgeLoginGoats(
     }
 
     const entry: EdgeLoginGoat = {
-      id: goat.id || 'Unknown',
-      name: goat.name || 'Unnamed',
-      breed: goat.breed || 'Unknown',
-      weight: goat.weight || '0.00 kg',
-      sex: goat.sex ?? goat.gender ?? 'Unknown',
-      age: goat.age ?? 'N/A',
-      health: goat.health ?? 'N/A',
-      dateSaved: goat.dateSaved ?? goat.date_saved ?? '',
+      id: goat.RFID_TagID || 'Unknown',
+      name: goat.GoatName || 'Unnamed',
+      breed: goat.Breed || 'Unknown',
+      weight: formatWeightKg(goat.Weight),
+      sex: goat.Sex || 'Unknown',
+      age: formatAgeFromBirthdate(goat.Birthdate),
+      health: goat.HealthNotes || 'N/A',
+      dateSaved: goat.DateRecorded || '',
     };
 
     if (Object.keys(encodedImages).length > 0) {
@@ -204,7 +275,8 @@ function InventoryScreen() {
   const farmerId = session?.farmerId ?? session?.uid ?? '';
 
   const [goats, setGoats] = useState<GoatProfile[]>([]);
-  const [selectedGoat, setSelectedGoat] = useState<GoatProfile | null>(null);
+  const [selectedRfid, setSelectedRfid] = useState<string | null>(null);
+  const [createModalOpen, setCreateModalOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [busyStatus, setBusyStatus] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -215,6 +287,11 @@ function InventoryScreen() {
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
   const [needsReauth, setNeedsReauth] = useState(false);
+
+  const selectedGoat = useMemo(
+    () => goats.find((g) => g.RFID_TagID === selectedRfid) ?? null,
+    [goats, selectedRfid]
+  );
 
   // Durable logout guard backed directly by AsyncStorage sync queue
   useEffect(() => {
@@ -238,6 +315,46 @@ function InventoryScreen() {
       setIsSyncingCloud(false);
     }
   }, [farmerId]);
+
+  const handleSaveGoatRecord = useCallback(
+    async (input: GoatRecordUpsertInput, options: { isCreate: boolean }) => {
+      if (!farmerId) return;
+      setErrorBanner(null);
+      const result = await upsertGoatFromApp(farmerId, input, options);
+      setGoats(result.goats);
+      setPendingCount(result.pendingCount);
+      setLastSyncedAt(result.lastSyncedAt);
+      setNeedsReauth(result.needsReauth);
+      if (result.error) {
+        setErrorBanner(result.error);
+      }
+      if (options.isCreate) {
+        setCreateModalOpen(false);
+        setSelectedRfid(null);
+      }
+    },
+    [farmerId]
+  );
+
+  const handleSaveMarketplaceListing = useCallback(
+    async (rfidTagId: string, update: MarketplaceListingUpdateInput) => {
+      if (!farmerId) return;
+      setErrorBanner(null);
+      const result = await updateGoatMarketplaceListing(
+        farmerId,
+        rfidTagId,
+        update
+      );
+      setGoats(result.goats);
+      setPendingCount(result.pendingCount);
+      setLastSyncedAt(result.lastSyncedAt);
+      setNeedsReauth(result.needsReauth);
+      if (result.error) {
+        setErrorBanner(result.error);
+      }
+    },
+    [farmerId]
+  );
 
   // 1. Hydrate local farmer inventory & queue immediately on mount (zero network needed)
   useEffect(() => {
@@ -346,6 +463,16 @@ function InventoryScreen() {
     );
   };
 
+  const handleOpenCreateModal = () => {
+    setSelectedRfid(null);
+    setCreateModalOpen(true);
+  };
+
+  const handleCloseDetailModal = () => {
+    setCreateModalOpen(false);
+    setSelectedRfid(null);
+  };
+
   const handleQrScanned = async (qr: EdgeQrPayload) => {
     if (!farmerId) return;
     setScannerOpen(false);
@@ -403,6 +530,9 @@ function InventoryScreen() {
       setPendingCount(result.pendingCount);
       setLastSyncedAt(result.lastSyncedAt);
       setNeedsReauth(result.needsReauth);
+      if (result.error) {
+        setErrorBanner(result.error);
+      }
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'BLE transfer failed.';
@@ -413,22 +543,51 @@ function InventoryScreen() {
   };
 
   const renderGoatCard = ({ item }: { item: GoatProfile }) => {
-    const rich = item as GoatWithOptionalFields;
-    const displayTitle = item.name || item.breed || 'Unnamed Goat';
+    const displayTitle = item.GoatName || item.Breed || 'Unnamed Goat';
     const imageUri = resolveGoatImageUri(item);
-    const isPending = item.syncStatus !== 'synced';
-    const rfidText = String(item.id || 'Unknown').trim();
+    const isSynced = item.sync_status === true;
+    const isFailed = !isSynced && item.queueStatus === 'failed';
+    const rfidText = String(item.RFID_TagID || 'Unknown').trim();
 
-    const breed = String(item.breed || 'Unknown Breed').trim();
-    const sex = String(rich.gender ?? rich.sex ?? '').trim();
+    const breed = String(item.Breed || 'Unknown Breed').trim();
+    const sex = String(item.Sex || '').trim();
     const metaLine =
       sex && sex.toLowerCase() !== 'unknown' ? `${breed}  •  ${sex}` : breed;
+
+    const listingStatus: MarketplaceStatus =
+      item.marketplaceStatus ?? 'Available';
+    const hasPrice =
+      typeof item.price === 'number' && Number.isFinite(item.price) && item.price > 0;
+
+    const marketBoxStyle =
+      listingStatus === 'Available'
+        ? styles.marketBoxAvailable
+        : listingStatus === 'Pending'
+        ? styles.marketBoxPending
+        : styles.marketBoxSold;
+
+    const marketLabelStyle =
+      listingStatus === 'Available'
+        ? styles.marketLabelAvailable
+        : listingStatus === 'Pending'
+        ? styles.marketLabelPending
+        : styles.marketLabelSold;
+
+    const marketValueStyle =
+      listingStatus === 'Available'
+        ? styles.marketValueAvailable
+        : listingStatus === 'Pending'
+        ? styles.marketValuePending
+        : styles.marketValueSold;
 
     return (
       <TouchableOpacity
         activeOpacity={0.82}
         style={styles.card}
-        onPress={() => setSelectedGoat(item)}
+        onPress={() => {
+          setCreateModalOpen(false);
+          setSelectedRfid(item.RFID_TagID);
+        }}
       >
         {/* Photo Container (matches LandingScreen card image box) */}
         <View style={styles.imgBox}>
@@ -444,18 +603,24 @@ function InventoryScreen() {
           <View
             style={[
               styles.cardSyncPill,
-              isPending ? styles.cardSyncPending : styles.cardSyncDone,
+              isSynced
+                ? styles.cardSyncDone
+                : isFailed
+                ? styles.cardSyncFailed
+                : styles.cardSyncPending,
             ]}
           >
             <Text
               style={[
                 styles.cardSyncPillText,
-                isPending
-                  ? styles.cardSyncPillTextPending
-                  : styles.cardSyncPillTextDone,
+                isSynced
+                  ? styles.cardSyncPillTextDone
+                  : isFailed
+                  ? styles.cardSyncPillTextFailed
+                  : styles.cardSyncPillTextPending,
               ]}
             >
-              {isPending ? 'Pending' : 'Synced'}
+              {isSynced ? 'Synced' : isFailed ? 'Failed' : 'Pending'}
             </Text>
           </View>
         </View>
@@ -475,10 +640,27 @@ function InventoryScreen() {
           </Text>
         </View>
 
-        {/* Emerald Weight Footer Badge */}
+        {/* Emerald Weight Badge */}
         <View style={styles.weightBox}>
           <Text style={styles.weightLabel}>WEIGHT</Text>
-          <Text style={styles.weightValue}>{formatWeight(item.weight)}</Text>
+          <Text style={styles.weightValue}>{formatWeightKg(item.Weight)}</Text>
+        </View>
+
+        {/* Marketplace Listing Status & Price Badge */}
+        <View style={[styles.marketBox, marketBoxStyle]}>
+          <Text style={[styles.marketLabel, marketLabelStyle]} numberOfLines={1}>
+            {listingStatus.toUpperCase()}
+          </Text>
+          <Text
+            style={[
+              styles.marketValue,
+              marketValueStyle,
+              !hasPrice && styles.marketValueUnset,
+            ]}
+            numberOfLines={1}
+          >
+            {formatCardPrice(item.price)}
+          </Text>
         </View>
       </TouchableOpacity>
     );
@@ -616,7 +798,7 @@ function InventoryScreen() {
       {/* 2-Column Goat Inventory Grid */}
       <FlatList
         data={goats}
-        keyExtractor={(item) => item.id}
+        keyExtractor={(item) => item.RFID_TagID}
         numColumns={2}
         renderItem={renderGoatCard}
         columnWrapperStyle={styles.gridRow}
@@ -639,16 +821,29 @@ function InventoryScreen() {
               <Text style={styles.emptyOverline}>LOCAL INVENTORY</Text>
               <Text style={styles.emptyTitle}>No Goats Listed Yet</Text>
               <Text style={styles.emptyBody}>
-                Tap the button below to scan the Raspberry Pi 5 kiosk QR code
-                and import goat profiles via Bluetooth.
+                Tap "+ Add Goat" to register a goat manually, or scan the
+                Raspberry Pi 5 kiosk QR code below to import profiles via
+                Bluetooth.
               </Text>
             </View>
           </View>
         }
       />
 
-      {/* Bottom BLE Sync Action Bar */}
+      {/* Bottom Action Bar: Manual Add + BLE Kiosk Sync */}
       <View style={styles.bottomBar}>
+        <TouchableOpacity
+          style={[
+            styles.addGoatButton,
+            Boolean(busyStatus) && styles.scanButtonDisabled,
+          ]}
+          disabled={Boolean(busyStatus)}
+          onPress={handleOpenCreateModal}
+          activeOpacity={0.8}
+        >
+          <Text style={styles.addGoatButtonText}>+ Add Goat</Text>
+        </TouchableOpacity>
+
         <TouchableOpacity
           style={[
             styles.scanButton,
@@ -658,16 +853,20 @@ function InventoryScreen() {
           onPress={() => setScannerOpen(true)}
           activeOpacity={0.8}
         >
-          <Text style={styles.scanButtonText}>
-            Scan Kiosk QR (Sync / Login)
+          <Text style={styles.scanButtonText} numberOfLines={1}>
+            Scan Kiosk QR
           </Text>
         </TouchableOpacity>
       </View>
 
-      {/* Goat Detail Modal */}
+      {/* Goat Detail / Create / Edit Modal */}
       <GoatDetailModal
-        goat={selectedGoat}
-        onClose={() => setSelectedGoat(null)}
+        visible={createModalOpen || Boolean(selectedGoat)}
+        mode={createModalOpen ? 'create' : 'detail'}
+        goat={createModalOpen ? null : selectedGoat}
+        onClose={handleCloseDetailModal}
+        onSaveRecord={handleSaveGoatRecord}
+        onSaveListing={handleSaveMarketplaceListing}
       />
 
       {/* QR Code Scanner Overlay */}
@@ -1001,6 +1200,10 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.noticeBg,
     borderColor: COLORS.noticeBorder,
   },
+  cardSyncFailed: {
+    backgroundColor: COLORS.errorBg,
+    borderColor: COLORS.errorBorder,
+  },
   cardSyncDone: {
     backgroundColor: COLORS.weightBg,
     borderColor: COLORS.weightBorder,
@@ -1011,6 +1214,9 @@ const styles = StyleSheet.create({
   },
   cardSyncPillTextPending: {
     color: COLORS.noticeLabel,
+  },
+  cardSyncPillTextFailed: {
+    color: COLORS.errorText,
   },
   cardSyncPillTextDone: {
     color: COLORS.weightValue,
@@ -1052,7 +1258,7 @@ const styles = StyleSheet.create({
   },
   weightBox: {
     width: '100%',
-    height: 38,
+    height: 36,
     borderRadius: 10,
     backgroundColor: COLORS.weightBg,
     borderWidth: 1,
@@ -1069,9 +1275,67 @@ const styles = StyleSheet.create({
     color: COLORS.weightLabel,
   },
   weightValue: {
-    fontSize: 14,
+    fontSize: 13.5,
     fontWeight: '700',
     color: COLORS.weightValue,
+  },
+  marketBox: {
+    width: '100%',
+    height: 34,
+    borderRadius: 10,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 10,
+    marginTop: 6,
+    gap: 6,
+  },
+  marketBoxAvailable: {
+    backgroundColor: COLORS.brandTealSoft,
+    borderColor: COLORS.brandTealBorder,
+  },
+  marketBoxPending: {
+    backgroundColor: COLORS.noticeBg,
+    borderColor: COLORS.noticeBorder,
+  },
+  marketBoxSold: {
+    backgroundColor: COLORS.soldBg,
+    borderColor: COLORS.soldBorder,
+  },
+  marketLabel: {
+    fontSize: 9.5,
+    fontWeight: '700',
+    letterSpacing: 0.4,
+  },
+  marketLabelAvailable: {
+    color: COLORS.brandTeal,
+  },
+  marketLabelPending: {
+    color: COLORS.noticeLabel,
+  },
+  marketLabelSold: {
+    color: COLORS.textSecondary,
+  },
+  marketValue: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    flexShrink: 1,
+    textAlign: 'right',
+  },
+  marketValueAvailable: {
+    color: COLORS.brandTealHover,
+  },
+  marketValuePending: {
+    color: COLORS.noticeText,
+  },
+  marketValueSold: {
+    color: COLORS.soldText,
+  },
+  marketValueUnset: {
+    fontSize: 11,
+    fontWeight: '600',
+    opacity: 0.8,
   },
 
   // --- Empty State ---
@@ -1140,20 +1404,40 @@ const styles = StyleSheet.create({
     borderTopColor: COLORS.headerBorder,
     paddingHorizontal: 16,
     paddingVertical: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  addGoatButton: {
+    height: 50,
+    paddingHorizontal: 18,
+    backgroundColor: COLORS.brandTealSoft,
+    borderWidth: 1.5,
+    borderColor: COLORS.brandTeal,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  addGoatButtonText: {
+    color: COLORS.brandTealHover,
+    fontSize: 14.5,
+    fontWeight: '700',
   },
   scanButton: {
+    flex: 1,
     height: 50,
     backgroundColor: COLORS.brandTeal,
     borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingHorizontal: 12,
   },
   scanButtonDisabled: {
     opacity: 0.55,
   },
   scanButtonText: {
     color: '#FFFFFF',
-    fontSize: 15,
+    fontSize: 14.5,
     fontWeight: '700',
   },
 });
