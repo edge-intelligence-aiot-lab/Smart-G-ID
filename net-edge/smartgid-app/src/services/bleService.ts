@@ -1,5 +1,10 @@
 import { PermissionsAndroid, Platform } from 'react-native';
-import { BleManager, Device, Subscription } from 'react-native-ble-plx';
+import {
+  BleManager,
+  ConnectionPriority,
+  Device,
+  Subscription,
+} from 'react-native-ble-plx';
 import {
   ACK_CHAR_UUID,
   ACK_PAYLOAD,
@@ -14,16 +19,24 @@ import {
 
 const bleManager = new BleManager();
 
+const REQUESTED_MTU = 512;
+const MAX_WRITE_CHUNK_SIZE = 495; // Matches Pi MAX_CHUNK_SIZE (fits cleanly in 2 BLE DLE packets)
+const LOGIN_WRITE_NO_RSP_MIN_INTERVAL_MS = 8; // Prevents flooding BlueZ D-Bus queue
+const LOGIN_SYNC_CHECKPOINT_CHUNKS = 16; // Periodic Write-With-Response barrier to guarantee delivery
 const CONNECT_TIMEOUT_MS = 10000;
 const SCAN_FALLBACK_TIMEOUT_MS = 8000;
-const FIRST_CHUNK_TIMEOUT_MS = 20000; // Covers Pi PIL thumbnail encoding time
+const FIRST_CHUNK_TIMEOUT_MS = 30000; // Covers Pi PIL 640x480+ encoding for larger herds
 const CHUNK_STALL_TIMEOUT_MS = 10000; // Resets on every incoming chunk
 const LOGIN_AUTH_OK_TIMEOUT_MS = 10000;
-const LOGIN_CONFIRM_TIMEOUT_MS = 25000; // Covers Pi image decoding & atomic swap
+const LOGIN_CONFIRM_TIMEOUT_MS = 40000; // Covers Pi high-res image decoding & atomic swap
 const MAX_LOGIN_PAYLOAD_BYTES = 15 * 1024 * 1024; // Matches Pi 15 MB safety cap
 
 const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-const EOF_BYTES = Array.from(EOF_MARKER, (ch) => ch.charCodeAt(0));
+const B64_LOOKUP = new Uint8Array(128).fill(255);
+for (let i = 0; i < B64_CHARS.length; i++) {
+  B64_LOOKUP[B64_CHARS.charCodeAt(i)] = i;
+}
+const EOF_BYTES = Uint8Array.from(EOF_MARKER, (ch) => ch.charCodeAt(0));
 
 export interface EdgeLoginAccount {
   id: string;
@@ -96,45 +109,49 @@ function utf8ToBase64(input: string): string {
   return out;
 }
 
-function base64ToBytes(b64: string): number[] {
-  const clean = b64.replace(/[^A-Za-z0-9+/=]/g, '');
-  const bytes: number[] = [];
-  for (let i = 0; i < clean.length; i += 4) {
-    const c0 = B64_CHARS.indexOf(clean[i]);
-    const c1 = B64_CHARS.indexOf(clean[i + 1]);
-    const c2 = clean[i + 2] === '=' ? -1 : B64_CHARS.indexOf(clean[i + 2]);
-    const c3 = clean[i + 3] === '=' ? -1 : B64_CHARS.indexOf(clean[i + 3]);
-    if (c0 < 0 || c1 < 0) continue;
+function base64ToBytes(b64: string): Uint8Array {
+  const out = new Uint8Array(((b64.length * 3) >> 2) + 3);
+  let outIdx = 0;
+  let buf = 0;
+  let bits = 0;
 
-    bytes.push((c0 << 2) | (c1 >> 4));
-    if (c2 >= 0) {
-      bytes.push(((c1 & 0x0f) << 4) | (c2 >> 2));
-      if (c3 >= 0) {
-        bytes.push(((c2 & 0x03) << 6) | c3);
-      }
+  for (let i = 0; i < b64.length; i++) {
+    const code = b64.charCodeAt(i);
+    if (code === 61 /* '=' */) break;
+    if (code >= 128) continue;
+    const val = B64_LOOKUP[code];
+    if (val === 255) continue;
+
+    buf = (buf << 6) | val;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out[outIdx++] = (buf >> bits) & 0xff;
+      buf &= (1 << bits) - 1;
     }
   }
-  return bytes;
+
+  return out.subarray(0, outIdx);
 }
 
-function utf8BytesToString(bytes: Uint8Array | number[]): string {
-  let out = '';
+function utf8BytesToString(bytes: Uint8Array): string {
+  const parts: string[] = [];
+  const codeUnits: number[] = [];
+  const flushLimit = 4096;
   let i = 0;
   const len = bytes.length;
 
   while (i < len) {
     const b0 = bytes[i++];
     if (b0 < 0x80) {
-      out += String.fromCharCode(b0);
+      codeUnits.push(b0);
     } else if ((b0 & 0xe0) === 0xc0 && i < len) {
       const b1 = bytes[i++];
-      out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+      codeUnits.push(((b0 & 0x1f) << 6) | (b1 & 0x3f));
     } else if ((b0 & 0xf0) === 0xe0 && i + 1 < len) {
       const b1 = bytes[i++];
       const b2 = bytes[i++];
-      out += String.fromCharCode(
-        ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
-      );
+      codeUnits.push(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
     } else if ((b0 & 0xf8) === 0xf0 && i + 2 < len) {
       const b1 = bytes[i++];
       const b2 = bytes[i++];
@@ -145,12 +162,21 @@ function utf8BytesToString(bytes: Uint8Array | number[]): string {
           ((b2 & 0x3f) << 6) |
           (b3 & 0x3f)) -
         0x10000;
-      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+      codeUnits.push(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
     } else {
-      out += '\ufffd';
+      codeUnits.push(0xfffd);
+    }
+
+    if (codeUnits.length >= flushLimit) {
+      parts.push(String.fromCharCode(...codeUnits));
+      codeUnits.length = 0;
     }
   }
-  return out;
+
+  if (codeUnits.length > 0) {
+    parts.push(String.fromCharCode(...codeUnits));
+  }
+  return parts.join('');
 }
 
 function base64ToUtf8(b64: string): string {
@@ -158,9 +184,9 @@ function base64ToUtf8(b64: string): string {
 }
 
 function chunksEndWithBytes(
-  chunks: number[][],
+  chunks: Uint8Array[],
   totalLength: number,
-  suffix: number[]
+  suffix: Uint8Array
 ): boolean {
   if (totalLength < suffix.length) return false;
   let sIdx = suffix.length - 1;
@@ -178,7 +204,7 @@ function chunksEndWithBytes(
 }
 
 function decodeChunksWithoutSuffix(
-  chunks: number[][],
+  chunks: Uint8Array[],
   totalLength: number,
   suffixLength: number
 ): string {
@@ -188,9 +214,13 @@ function decodeChunksWithoutSuffix(
 
   for (const chunk of chunks) {
     if (offset >= payloadLength) break;
-    const take = Math.min(chunk.length, payloadLength - offset);
-    for (let i = 0; i < take; i++) {
-      combined[offset++] = chunk[i];
+    const remaining = payloadLength - offset;
+    if (chunk.length <= remaining) {
+      combined.set(chunk, offset);
+      offset += chunk.length;
+    } else {
+      combined.set(chunk.subarray(0, remaining), offset);
+      offset += remaining;
     }
   }
 
@@ -299,6 +329,30 @@ async function connectToPi(mac: string, onStatus?: (msg: string) => void): Promi
   }
 }
 
+async function negotiateHighSpeedLink(
+  device: Device,
+  onStatus?: (msg: string) => void
+): Promise<Device> {
+  if (Platform.OS !== 'android') {
+    return device;
+  }
+
+  onStatus?.(`Negotiating high-speed BLE link (MTU ${REQUESTED_MTU}B)...`);
+  try {
+    device = await device.requestMTU(REQUESTED_MTU);
+  } catch {
+    // Continue even if phone negotiates a smaller MTU (e.g., 185-247B)
+  }
+
+  try {
+    device = await device.requestConnectionPriority(ConnectionPriority.High);
+  } catch {
+    // Non-fatal on devices that ignore connection priority hints
+  }
+
+  return device;
+}
+
 export async function fetchPayloadFromEdgeDevice(
   qr: EdgeQrPayload,
   onStatus?: (status: string) => void
@@ -315,20 +369,14 @@ export async function fetchPayloadFromEdgeDevice(
 
   try {
     device = await connectToPi(qr.mac, onStatus);
+    device = await negotiateHighSpeedLink(device, onStatus);
 
-    if (Platform.OS === 'android') {
-      onStatus?.('Negotiating BLE MTU (512B)...');
-      try {
-        device = await device.requestMTU(512);
-      } catch {
-        // Continue even if phone negotiates a smaller MTU (e.g., 185-247B)
-      }
-    }
-
-    onStatus?.('Discovering Goat Sync service...');
+    const mtuLabel =
+      typeof device.mtu === 'number' && device.mtu >= 23 ? ` (MTU ${device.mtu}B)` : '';
+    onStatus?.(`Discovering Goat Sync service${mtuLabel}...`);
     device = await device.discoverAllServicesAndCharacteristics();
 
-    const byteChunks: number[][] = [];
+    const byteChunks: Uint8Array[] = [];
     let totalBytes = 0;
     let settled = false;
     let watchdog: ReturnType<typeof setTimeout> | null = null;
@@ -489,22 +537,17 @@ export async function sendLoginPayloadToEdgeDevice(
 
   try {
     device = await connectToPi(qr.mac, onStatus);
-
-    if (Platform.OS === 'android') {
-      onStatus?.('Negotiating BLE MTU (512B)...');
-      try {
-        device = await device.requestMTU(512);
-      } catch {
-        // Fall back to negotiated/default MTU
-      }
-    }
-
-    onStatus?.('Discovering Goat Kiosk service...');
-    device = await device.discoverAllServicesAndCharacteristics();
+    device = await negotiateHighSpeedLink(device, onStatus);
 
     const negotiatedMtu =
       typeof device.mtu === 'number' && device.mtu >= 23 ? device.mtu : 185;
-    const writeChunkSize = Math.max(20, Math.min(240, negotiatedMtu - 3));
+    const writeChunkSize = Math.max(
+      20,
+      Math.min(MAX_WRITE_CHUNK_SIZE, negotiatedMtu - 3)
+    );
+
+    onStatus?.(`Discovering Goat Kiosk service (MTU ${negotiatedMtu}B)...`);
+    device = await device.discoverAllServicesAndCharacteristics();
 
     let authSettled = false;
     let doneSettled = false;
@@ -609,10 +652,13 @@ export async function sendLoginPayloadToEdgeDevice(
       await authOkPromise;
 
       // 3. Stream account + goats JSON (with Base64 images) + __EOF__ to LOGIN_CHAR_UUID
+      // Uses Write-Without-Response for bulk speed with periodic Write-With-Response checkpoints
       const totalBytes = serialized.length;
       const totalKb = Math.max(1, Math.round(totalBytes / 1024));
       let sentBytes = 0;
       let lastReportedPct = -1;
+      let chunkIndex = 0;
+      let useWriteWithoutResponse = true;
 
       onStatus?.(`Sending account & inventory (${totalKb} KB)...`);
 
@@ -620,12 +666,47 @@ export async function sendLoginPayloadToEdgeDevice(
         if (remoteError) throw remoteError;
 
         const slice = serialized.slice(offset, offset + writeChunkSize);
-        await device.writeCharacteristicWithResponseForService(
-          EDGE_SERVICE_UUID,
-          LOGIN_CHAR_UUID,
-          utf8ToBase64(slice)
-        );
+        const b64Slice = utf8ToBase64(slice);
+        const isLastChunk = offset + writeChunkSize >= totalBytes;
+        const isCheckpoint =
+          !useWriteWithoutResponse ||
+          isLastChunk ||
+          (chunkIndex > 0 && chunkIndex % LOGIN_SYNC_CHECKPOINT_CHUNKS === 0);
 
+        if (isCheckpoint) {
+          await device.writeCharacteristicWithResponseForService(
+            EDGE_SERVICE_UUID,
+            LOGIN_CHAR_UUID,
+            b64Slice
+          );
+        } else {
+          const writeStart = Date.now();
+          try {
+            await device.writeCharacteristicWithoutResponseForService(
+              EDGE_SERVICE_UUID,
+              LOGIN_CHAR_UUID,
+              b64Slice
+            );
+          } catch {
+            // Fall back cleanly if the BLE stack rejects Write-Without-Response
+            useWriteWithoutResponse = false;
+            await device.writeCharacteristicWithResponseForService(
+              EDGE_SERVICE_UUID,
+              LOGIN_CHAR_UUID,
+              b64Slice
+            );
+          }
+
+          if (useWriteWithoutResponse) {
+            const elapsed = Date.now() - writeStart;
+            const remainingDelay = LOGIN_WRITE_NO_RSP_MIN_INTERVAL_MS - elapsed;
+            if (remainingDelay > 0) {
+              await sleep(remainingDelay);
+            }
+          }
+        }
+
+        chunkIndex++;
         sentBytes = Math.min(totalBytes, offset + slice.length);
         const pct = Math.floor((sentBytes * 100) / totalBytes);
         const bucket = Math.floor(pct / 10) * 10;

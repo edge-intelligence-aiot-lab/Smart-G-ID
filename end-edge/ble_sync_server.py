@@ -38,11 +38,16 @@ ACK_CHAR_UUID     = "12345678-1234-5678-1234-56789abcdef3"
 LOGIN_CHAR_UUID   = "12345678-1234-5678-1234-56789abcdef4"
 
 DEVICE_ID = "RPi5-Goat-Terminal"
-CHUNK_SIZE = 180               # Safe ASCII byte slice for 185-512B MTU
-CHUNK_DELAY_MS = 20            # Pacing delay so BlueZ does not drop notifications
+DEFAULT_CHUNK_SIZE = 180       # Fallback if BlueZ does not report a negotiated MTU
+MIN_CHUNK_SIZE = 20            # Minimum BLE ATT notification payload (MTU 23 - 3)
+MAX_CHUNK_SIZE = 495           # Safe cap for 512-517B MTU (fits cleanly in 2 BLE DLE packets)
+CHUNK_DELAY_MS = 10            # Pacing delay so BlueZ does not drop notifications
 INCLUDE_THUMBNAILS = True
+DUPLICATE_FACE_AS_PRIMARY = True  # Set False once mobile app confirms fallback to images["Face"]
 CAMERA_ANGLES = ("Face", "LeftSide", "RightSide", "Rear")
-MAX_THUMBNAIL_BYTES = 3500     # Keep each angle JPEG under ~3.5 KB (~4.6 KB Base64)
+IMAGE_SIZE_LADDER = ((800, 600), (640, 480))
+IMAGE_QUALITY_LADDER = (75, 65, 55, 45)
+MAX_THUMBNAIL_BYTES = 25000    # Keep each angle JPEG under ~25 KB (~33 KB Base64) for clear 640x480 photos
 MAX_LOGIN_PAYLOAD_BYTES = 15 * 1024 * 1024  # 15 MB safety cap for inbound login + images
 POST_COMPLETE_TEARDOWN_MS = 800  # Grace window so phone receives LOGIN_OK before disconnect
 OWNER_META_FILE = ".inventory_owner.json"
@@ -283,6 +288,7 @@ class BleSyncServer:
         self._session_id = 0
         self._transfer_id = 0
         self._client_device_paths = set()
+        self._negotiated_mtu = None
         self._status_callback = None
         self._complete_callback = None
 
@@ -365,6 +371,13 @@ class BleSyncServer:
                 return path
         return None
 
+    def _get_active_chunk_size(self):
+        """Derives a safe notification chunk size from the negotiated ATT MTU."""
+        if self._negotiated_mtu is None:
+            return DEFAULT_CHUNK_SIZE
+        # Reserve 3 bytes for the ATT notification header (opcode + attribute handle)
+        return max(MIN_CHUNK_SIZE, min(self._negotiated_mtu - 3, MAX_CHUNK_SIZE))
+
     # --- HANDOFF TIMING TELEMETRY (Thread-safe for UI & CSV) ---
     def _reset_timing(self, mode):
         now = time.perf_counter()
@@ -383,6 +396,8 @@ class BleSyncServer:
                 "goats": 0,
                 "payload_bytes": 0,
                 "chunks": 0,
+                "mtu": None,
+                "chunk_size": DEFAULT_CHUNK_SIZE,
             }
 
     def _reset_transfer_timing(self):
@@ -399,6 +414,8 @@ class BleSyncServer:
             self._timing["goats"] = 0
             self._timing["payload_bytes"] = 0
             self._timing["chunks"] = 0
+            self._timing["mtu"] = None
+            self._timing["chunk_size"] = DEFAULT_CHUNK_SIZE
 
     def _clear_active_timing(self):
         with self._timing_lock:
@@ -431,6 +448,8 @@ class BleSyncServer:
             "handoff_elapsed_s": max(0.0, now - auth_start) if auth_start else 0.0,
             "chunks": t.get("chunks", 0),
             "payload_bytes": t.get("payload_bytes", 0),
+            "mtu": t.get("mtu"),
+            "chunk_size": t.get("chunk_size", DEFAULT_CHUNK_SIZE),
             "last_timing": last,
         }
 
@@ -451,6 +470,8 @@ class BleSyncServer:
         final_goats = t.get("goats", 0) if goats is None else int(goats)
         final_bytes = t.get("payload_bytes", 0) if payload_bytes is None else int(payload_bytes)
         final_chunks = t.get("chunks", 0) if chunks is None else int(chunks)
+        final_mtu = t.get("mtu") or self._negotiated_mtu
+        final_chunk_size = t.get("chunk_size", DEFAULT_CHUNK_SIZE)
 
         ble_setup_s = max(0.0, adv_ready - session_start)
         qr_to_auth_s = max(0.0, auth_start - adv_ready)
@@ -487,6 +508,8 @@ class BleSyncServer:
             "pure_ble_handoff_s": round(pure_ble_handoff_s, 3),
             "total_session_s": round(total_session_s, 3),
             "throughput_kbps": round(throughput_kbps, 2),
+            "mtu": final_mtu,
+            "chunk_size": final_chunk_size,
         }
 
         with self._timing_lock:
@@ -494,8 +517,10 @@ class BleSyncServer:
 
         if self.testing:
             stage_label = "Payload Build" if mode == "sync" else "DB Apply"
+            mtu_text = f"{final_mtu}B" if final_mtu else "unknown"
             print(
                 f"\n[BLE TIMING] Trial #{summary['trial']} ({mode.upper()}) — {summary['timestamp']}\n"
+                f"  Link MTU / Chunk Size       : {mtu_text} / {final_chunk_size}B\n"
                 f"  QR Ready -> Auth (Scan+Conn): {summary['qr_to_auth_s']:.3f} s\n"
                 f"  {stage_label:<28}: {summary['prep_or_apply_s']:.3f} s\n"
                 f"  BLE Transfer ({final_chunks} chunks, {final_bytes/1024:.1f} KB): "
@@ -533,7 +558,7 @@ class BleSyncServer:
                 or os.path.getsize(self.timing_csv_path) == 0
             )
             with open(self.timing_csv_path, "a", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
                 if write_header:
                     writer.writeheader()
                 writer.writerow(summary)
@@ -565,6 +590,7 @@ class BleSyncServer:
             self._active_token = token
             self._authenticated = False
             self._client_device_paths.clear()
+            self._negotiated_mtu = None
             self._status_callback = status_callback
             self._complete_callback = complete_callback
             self._login_buffer.clear()
@@ -593,6 +619,7 @@ class BleSyncServer:
             self._session_mode = None
             self._active_token = None
             self._authenticated = False
+            self._negotiated_mtu = None
             self._login_buffer.clear()
             self._login_last_kb = 0
             self._status_callback = None
@@ -623,6 +650,7 @@ class BleSyncServer:
             self._active_token = None
             self._session_mode = None
             self._authenticated = False
+            self._negotiated_mtu = None
             self._status_callback = None
             self._complete_callback = None
             self._teardown_ble_now()
@@ -778,18 +806,28 @@ class BleSyncServer:
             print(f"[BLE] UnregisterApplication note: {e}")
 
     def _record_client_device(self, options):
-        """Records the BlueZ D-Bus device path of any phone interacting with this GATT server."""
+        """Records the BlueZ D-Bus device path and negotiated ATT MTU of the connected phone."""
         if not isinstance(options, dict):
             return
         device_path = options.get("device")
         if device_path:
             self._client_device_paths.add(str(device_path))
 
+        mtu = options.get("mtu")
+        if mtu is not None:
+            try:
+                mtu_val = int(mtu)
+                if mtu_val >= 23:
+                    self._negotiated_mtu = mtu_val
+            except (TypeError, ValueError):
+                pass
+
     def _handle_notify_stopped(self):
         """Resets in-flight transfer state if the phone disconnects mid-session so it can retry."""
         if self._active_token and self._authenticated:
             self._transfer_id += 1
             self._authenticated = False
+            self._negotiated_mtu = None
             self._login_buffer.clear()
             self._login_last_kb = 0
             self._reset_transfer_timing()
@@ -856,17 +894,23 @@ class BleSyncServer:
         self._transfer_id += 1
         current_session = self._session_id
         current_transfer = self._transfer_id
+        chunk_size = self._get_active_chunk_size()
 
         with self._timing_lock:
             if self._timing:
                 self._timing["auth_start"] = auth_ts
                 self._timing["phase"] = "authenticated"
+                self._timing["mtu"] = self._negotiated_mtu
+                self._timing["chunk_size"] = chunk_size
 
         # --- LOGIN MODE (Phone -> Pi) ---
         if self._session_mode == "login":
             self._login_buffer.clear()
             self._login_last_kb = 0
-            print("[BLE] Login token verified! Waiting for account payload on LOGIN_CHAR_UUID...")
+            print(
+                f"[BLE] Login token verified (MTU={self._negotiated_mtu or 'unknown'})! "
+                "Waiting for account payload on LOGIN_CHAR_UUID..."
+            )
             self._send_control_when_ready(b"AUTH_OK", current_session, current_transfer)
             self._notify_status("Connected — Receiving account & inventory...")
             return
@@ -879,7 +923,7 @@ class BleSyncServer:
 
         # Pure ASCII JSON guarantees chunk slicing never splits multi-byte UTF-8 characters
         json_bytes = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("ascii")
-        chunks = [json_bytes[i : i + CHUNK_SIZE] for i in range(0, len(json_bytes), CHUNK_SIZE)]
+        chunks = [json_bytes[i : i + chunk_size] for i in range(0, len(json_bytes), chunk_size)]
         chunks.append(EOF_MARKER)
 
         prep_ts = time.perf_counter()
@@ -891,7 +935,11 @@ class BleSyncServer:
                 self._timing["chunks"] = len(chunks) - 1
                 self._timing["phase"] = "streaming"
 
-        print(f"[BLE] Streaming {len(json_bytes)} bytes in {len(chunks) - 1} chunks + __EOF__...")
+        mtu_label = self._negotiated_mtu if self._negotiated_mtu is not None else "unknown"
+        print(
+            f"[BLE] Streaming {len(json_bytes)} bytes in {len(chunks) - 1} chunks "
+            f"(MTU={mtu_label}, chunk={chunk_size}B) + __EOF__..."
+        )
         self._stream_chunks(chunks, current_session, current_transfer, goat_count)
 
     def _send_control_when_ready(self, message_bytes, session_id, transfer_id):
@@ -1289,10 +1337,11 @@ class BleSyncServer:
                     images_map = self._encode_all_angles(folder_path, rfid)
                     if images_map:
                         entry["images"] = images_map
-                        # Keep Face (or first available image) as primary thumbnail for compatibility
-                        entry["imageBase64"] = images_map.get(
-                            "Face", next(iter(images_map.values()))
-                        )
+                        if DUPLICATE_FACE_AS_PRIMARY:
+                            # Keep Face (or first available image) as primary thumbnail for compatibility
+                            entry["imageBase64"] = images_map.get(
+                                "Face", next(iter(images_map.values()))
+                            )
 
                 goats.append(entry)
             except Exception as e:
@@ -1329,11 +1378,11 @@ class BleSyncServer:
                 base_img = src.convert("RGB")
                 raw_bytes = None
 
-                for max_size in ((160, 120), (120, 90)):
+                for max_size in IMAGE_SIZE_LADDER:
                     img = base_img.copy()
                     img.thumbnail(max_size, resample)
 
-                    for quality in (60, 45, 32, 22):
+                    for quality in IMAGE_QUALITY_LADDER:
                         buf = io.BytesIO()
                         img.save(buf, format="JPEG", quality=quality, optimize=True)
                         raw_bytes = buf.getvalue()
