@@ -11,7 +11,7 @@ import secrets
 import tempfile
 import threading
 from datetime import datetime
-from PIL import Image
+from PIL import Image, features
 
 import dbus
 import dbus.exceptions
@@ -43,11 +43,14 @@ MIN_CHUNK_SIZE = 20            # Minimum BLE ATT notification payload (MTU 23 - 
 MAX_CHUNK_SIZE = 495           # Safe cap for 512-517B MTU (fits cleanly in 2 BLE DLE packets)
 CHUNK_DELAY_MS = 10            # Pacing delay so BlueZ does not drop notifications
 INCLUDE_THUMBNAILS = True
-DUPLICATE_FACE_AS_PRIMARY = True  # Set False once mobile app confirms fallback to images["Face"]
+DUPLICATE_FACE_AS_PRIMARY = False  # Mobile app reads Face directly from images["Face"]
+USE_WEBP = True                # Encode thumbnails as WebP when libwebp is available in Pillow
+WEBP_METHOD = 4                # Balanced speed/compression on RPi 5 (0=fastest, 6=slowest)
+WEBP_AVAILABLE = bool(features.check("webp"))
 CAMERA_ANGLES = ("Face", "LeftSide", "RightSide", "Rear")
 IMAGE_SIZE_LADDER = ((800, 600), (640, 480))
 IMAGE_QUALITY_LADDER = (75, 65, 55, 45)
-MAX_THUMBNAIL_BYTES = 25000    # Keep each angle JPEG under ~25 KB (~33 KB Base64) for clear 640x480 photos
+MAX_THUMBNAIL_BYTES = 18000    # Keep each angle under ~18 KB WebP (~24 KB Base64) for fast BLE handoffs
 MAX_LOGIN_PAYLOAD_BYTES = 15 * 1024 * 1024  # 15 MB safety cap for inbound login + images
 POST_COMPLETE_TEARDOWN_MS = 800  # Grace window so phone receives LOGIN_OK before disconnect
 OWNER_META_FILE = ".inventory_owner.json"
@@ -350,7 +353,13 @@ class BleSyncServer:
 
             self._adv = SyncAdvertisement(self._bus, 0)
 
-            print(f"[BLE] Adapter ready (idle) on {self._adapter_path} ({self.adapter_mac})")
+            img_fmt = "WEBP" if (USE_WEBP and WEBP_AVAILABLE) else "JPEG"
+            if USE_WEBP and not WEBP_AVAILABLE:
+                print("[BLE] Warning: Pillow WebP support not detected; falling back to JPEG.")
+            print(
+                f"[BLE] Adapter ready (idle) on {self._adapter_path} "
+                f"({self.adapter_mac}, image_format={img_fmt})"
+            )
             self._ready_event.set()
             self._mainloop.run()
 
@@ -1241,7 +1250,7 @@ class BleSyncServer:
 
                 file_prefix = self._safe_file_prefix(rfid)
 
-                # Save all Base64 goat images sent by the phone
+                # Save all Base64 goat images sent by the phone (supports WebP, JPEG, PNG)
                 images_map = raw_goat.get("images")
                 saved_any_image = False
                 if isinstance(images_map, dict) and images_map:
@@ -1363,7 +1372,7 @@ class BleSyncServer:
         # Fallback if a folder has images that do not match the [RFID]_[Angle].jpg naming
         if not encoded:
             for file in sorted(os.listdir(folder_path)):
-                if file.lower().endswith((".jpg", ".jpeg", ".png")):
+                if file.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
                     b64_str = self._file_to_base64(os.path.join(folder_path, file))
                     if b64_str:
                         encoded["Face"] = b64_str
@@ -1373,6 +1382,7 @@ class BleSyncServer:
 
     def _file_to_base64(self, img_path):
         resample = getattr(Image, "Resampling", Image).LANCZOS
+        use_webp = USE_WEBP and WEBP_AVAILABLE
         try:
             with Image.open(img_path) as src:
                 base_img = src.convert("RGB")
@@ -1384,12 +1394,15 @@ class BleSyncServer:
 
                     for quality in IMAGE_QUALITY_LADDER:
                         buf = io.BytesIO()
-                        img.save(buf, format="JPEG", quality=quality, optimize=True)
+                        if use_webp:
+                            img.save(buf, format="WEBP", quality=quality, method=WEBP_METHOD)
+                        else:
+                            img.save(buf, format="JPEG", quality=quality, optimize=True)
                         raw_bytes = buf.getvalue()
                         if len(raw_bytes) <= MAX_THUMBNAIL_BYTES:
                             return base64.b64encode(raw_bytes).decode("ascii")
 
-                # Last resort: send the smallest generated JPEG rather than dropping the angle
+                # Last resort: send the smallest generated image rather than dropping the angle
                 if raw_bytes:
                     return base64.b64encode(raw_bytes).decode("ascii")
         except Exception as e:

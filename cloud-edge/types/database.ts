@@ -9,7 +9,7 @@ export interface Farmer {
 export type GoatSex = 'Male' | 'Female' | 'Buck' | 'Doe' | 'Wether';
 
 export interface LivestockProfile {
-  RFID_TagID: string; // Primary Key / Firestore Document ID
+  RFID_TagID: string; // Raw physical RFID tag (unique per FarmerID; Firestore doc ID is `{FarmerID}-{RFID_TagID}`)
   FarmerID: string;
   GoatName: string;
   Breed: string;
@@ -28,11 +28,43 @@ export interface LivestockProfile {
 export type MarketplaceStatus = 'Available' | 'Sold' | 'Pending';
 
 export interface MarketplaceListing {
-  ListingID: string;
-  RFID_TagID: string;
+  ListingID: string; // `LIST-{FarmerID}-{RFID_TagID}`
+  RFID_TagID: string; // Raw physical RFID tag
   Price: number;
   Status: MarketplaceStatus;
   ListedDate?: string;
+}
+
+/**
+ * Shared Firestore document ID helpers for account-scoped records.
+ */
+export function buildProfileDocId(farmerId: string, rfidTagId: string): string {
+  return `${farmerId.trim()}-${rfidTagId.trim()}`;
+}
+
+export function buildListingId(farmerId: string, rfidTagId: string): string {
+  return `LIST-${buildProfileDocId(farmerId, rfidTagId)}`;
+}
+
+export function extractRfidFromProfileDocId(
+  docId: string,
+  farmerId: string
+): string {
+  const trimmedId = docId.trim();
+  const prefix = `${farmerId.trim()}-`;
+  if (prefix.length > 1 && trimmedId.startsWith(prefix)) {
+    return trimmedId.slice(prefix.length);
+  }
+  return trimmedId;
+}
+
+/**
+ * Derives the parent Livestock_Profiles document ID (`{FarmerID}-{RFID_TagID}`)
+ * from a canonical ListingID (`LIST-{FarmerID}-{RFID_TagID}`).
+ */
+export function profileDocIdFromListingId(listingId: string): string {
+  const trimmed = listingId.trim();
+  return trimmed.startsWith('LIST-') ? trimmed.slice('LIST-'.length) : trimmed;
 }
 
 // Composite / Joined types for public directory workflows

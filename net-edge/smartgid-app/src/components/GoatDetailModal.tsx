@@ -13,7 +13,10 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { validateRfidTagId } from '../services/goatInventory';
+import {
+  toImageUriOrDataUri,
+  validateRfidTagId,
+} from '../services/goatInventory';
 import {
   CAMERA_ANGLE_ORDER,
   CameraAngle,
@@ -107,21 +110,7 @@ const ANGLE_LABELS: Record<CameraAngle, string> = {
 };
 
 function normalizeImageUri(raw?: string | null): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-
-  if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('data:image/') ||
-    trimmed.startsWith('file://') ||
-    trimmed.startsWith('content://')
-  ) {
-    return trimmed;
-  }
-
-  return `data:image/jpeg;base64,${trimmed}`;
+  return toImageUriOrDataUri(raw);
 }
 
 function getOrderedGalleryList(goat: GoatProfile): string[] {

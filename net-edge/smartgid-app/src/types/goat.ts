@@ -37,11 +37,11 @@ export type SyncQueueOperation =
 export type ClearableProfileField = 'Birthdate' | 'HealthNotes';
 
 /**
- * Canonical Firestore document contract for Livestock_Profiles/{RFID_TagID}
+ * Canonical Firestore document contract for Livestock_Profiles/{FarmerID}-{RFID_TagID}
  * (matches cloud-edge database.ts).
  */
 export interface LivestockProfile {
-  RFID_TagID: string; // Primary Key / Firestore Document ID
+  RFID_TagID: string; // Raw physical RFID tag (unique per FarmerID; Firestore doc ID is `{FarmerID}-{RFID_TagID}`)
   FarmerID: string;
   GoatName: string;
   Breed: string;
@@ -58,12 +58,12 @@ export interface LivestockProfile {
 }
 
 /**
- * Canonical Firestore document contract for Marketplace_Listings/{ListingID}
+ * Canonical Firestore document contract for Marketplace_Listings/LIST-{FarmerID}-{RFID_TagID}
  * (matches cloud-edge database.ts).
  */
 export interface MarketplaceListing {
-  ListingID: string;
-  RFID_TagID: string;
+  ListingID: string; // `LIST-{FarmerID}-{RFID_TagID}`
+  RFID_TagID: string; // Raw physical RFID tag
   Price: number;
   Status: MarketplaceStatus;
   ListedDate?: string;
@@ -106,14 +106,14 @@ export interface GoatProfile extends LivestockProfile {
   queueStatus?: RecordSyncStatus;
   /** Local-only client UUID for queue tracking / debugging */
   recordId?: string;
-  /** Local-only mirror of Marketplace_Listings/{ListingID} */
+  /** Local-only mirror of Marketplace_Listings/LIST-{FarmerID}-{RFID_TagID} */
   listingId?: string;
   price?: number;
   marketplaceStatus?: MarketplaceStatus;
   listedDate?: string;
   /** True when local price/status edits are waiting to sync to Marketplace_Listings */
   listingSyncPending?: boolean;
-  /** True when no Marketplace_Listings/{ListingID} document exists in Firestore */
+  /** True when no Marketplace_Listings/LIST-{FarmerID}-{RFID_TagID} document exists in Firestore */
   listingMissingInCloud?: boolean;
   /** ISO timestamp when this record was last verified field-for-field against Firestore */
   lastVerifiedAt?: string;
@@ -202,7 +202,7 @@ export interface IngestResponse {
 
 export interface SyncQueueItem {
   recordId: string; // Client-generated UUID for local queue tracking
-  RFID_TagID: string; // Firestore document ID (primary key)
+  RFID_TagID: string; // Raw physical RFID tag (Firestore doc ID is `{FarmerID}-{RFID_TagID}`)
   FarmerID: string; // Cached FarmerID / Firebase UID of logged-in farmer
   collectedAt: string; // Device UTC ISO timestamp
   operation?: SyncQueueOperation; // Defaults to 'ble_ingest' for backwards compatibility
@@ -212,7 +212,7 @@ export interface SyncQueueItem {
   lastError?: string;
   /** True when this queue entry represents a brand-new goat created in Net-edge */
   isCreate?: boolean;
-  /** True once Livestock_Profiles/{RFID_TagID} has been written to Firestore (prevents resurrecting deleted docs on retry) */
+  /** True once Livestock_Profiles/{FarmerID}-{RFID_TagID} has been written to Firestore (prevents resurrecting deleted docs on retry) */
   profileUploaded?: boolean;
   /** True when this operation should write a weight telemetry_logs entry */
   recordTelemetry?: boolean;

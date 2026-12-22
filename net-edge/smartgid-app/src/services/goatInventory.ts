@@ -52,11 +52,37 @@ function lastSyncKey(farmerId: string): string {
 }
 
 /**
- * Deterministic Marketplace_Listings document ID derived from RFID_TagID.
- * Prevents duplicate listings when a goat is re-weighed, edited, or re-synced.
+ * Deterministic account-scoped Livestock_Profiles document ID:
+ * `{FarmerID}-{RFID_TagID}`.
+ * Allows multiple accounts to register the same physical RFID tag without colliding.
  */
-export function buildListingId(rfidTagId: string): string {
-  return `LIST-${rfidTagId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+export function buildProfileDocId(farmerId: string, rfidTagId: string): string {
+  return `${farmerId.trim()}-${rfidTagId.trim()}`;
+}
+
+/**
+ * Deterministic account-scoped Marketplace_Listings document ID:
+ * `LIST-{FarmerID}-{RFID_TagID}`.
+ * Prevents cross-account collisions and duplicate listings on re-sync/edit.
+ */
+export function buildListingId(farmerId: string, rfidTagId: string): string {
+  return `LIST-${buildProfileDocId(farmerId, rfidTagId)}`;
+}
+
+/**
+ * Extracts the raw RFID_TagID from an account-scoped Firestore document ID
+ * when falling back from a document snapshot missing `RFID_TagID`.
+ */
+export function extractRfidFromProfileDocId(
+  docId: string,
+  farmerId: string
+): string {
+  const trimmedId = docId.trim();
+  const prefix = `${farmerId.trim()}-`;
+  if (prefix.length > 1 && trimmedId.startsWith(prefix)) {
+    return trimmedId.slice(prefix.length);
+  }
+  return trimmedId;
 }
 
 /**
@@ -272,9 +298,21 @@ function normalizeIsoDate(raw: unknown, fallback: string): string {
 }
 
 /**
- * Formats raw base64 into a JPEG data URI while preserving existing data URIs or URLs.
+ * Infers the image MIME type from raw Base64 magic bytes so WebP, PNG, GIF,
+ * and legacy JPEG payloads are all tagged accurately.
  */
-function toImageUriOrDataUri(raw: unknown): string | null {
+function detectBase64ImageMime(b64: string): string {
+  if (b64.startsWith('UklGR')) return 'image/webp';
+  if (b64.startsWith('iVBOR')) return 'image/png';
+  if (b64.startsWith('R0lGO')) return 'image/gif';
+  return 'image/jpeg';
+}
+
+/**
+ * Formats raw base64 into a MIME-accurate data URI while preserving existing
+ * data URIs or URLs.
+ */
+export function toImageUriOrDataUri(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -289,7 +327,7 @@ function toImageUriOrDataUri(raw: unknown): string | null {
     return trimmed;
   }
 
-  return `data:image/jpeg;base64,${trimmed}`;
+  return `data:${detectBase64ImageMime(trimmed)};base64,${trimmed}`;
 }
 
 function isCloudStorableImage(value: string): boolean {
@@ -424,6 +462,9 @@ function normalizeGoatRecord(
     raw.DeviceID ?? raw.sourceDeviceId ?? options?.deviceId ?? prev?.DeviceID ?? ''
   ).trim();
 
+  const resolvedFarmerId =
+    String(raw.FarmerID ?? raw.userId ?? farmerId).trim() || farmerId;
+
   const inferredSynced =
     options?.forceSyncStatus !== undefined
       ? options.forceSyncStatus
@@ -473,7 +514,7 @@ function normalizeGoatRecord(
 
   const resolvedListingId =
     String(raw.listingId ?? raw.ListingID ?? prev?.listingId ?? '').trim() ||
-    buildListingId(rfid);
+    buildListingId(resolvedFarmerId, rfid);
 
   const hasExplicitPrice = raw.price !== undefined || raw.Price !== undefined;
   const resolvedPrice = hasExplicitPrice
@@ -505,7 +546,7 @@ function normalizeGoatRecord(
 
   const profile: GoatProfile = {
     RFID_TagID: rfid,
-    FarmerID: String(raw.FarmerID ?? raw.userId ?? farmerId).trim() || farmerId,
+    FarmerID: resolvedFarmerId,
     GoatName: rawName || `Capra-${rfid.slice(-4)}`,
     Breed: rawBreed || 'Unknown',
     Weight: parseWeightKg(raw.Weight ?? raw.weight, prev?.Weight ?? 0),
@@ -543,6 +584,7 @@ function normalizeGoatRecord(
  */
 function buildFirestoreProfile(
   goat: GoatProfile,
+  farmerId: string,
   syncedAtIso: string,
   options: { includeEmptyImage: boolean }
 ): Partial<LivestockProfile> &
@@ -599,8 +641,8 @@ function buildFirestoreProfile(
       | 'sync_status'
       | 'lastSyncedAt'
     > = {
-    RFID_TagID: goat.RFID_TagID,
-    FarmerID: goat.FarmerID,
+    RFID_TagID: goat.RFID_TagID.trim(),
+    FarmerID: farmerId.trim(),
     GoatName: goat.GoatName,
     Breed: goat.Breed,
     Weight: parseWeightKg(goat.Weight, 0),
@@ -678,13 +720,14 @@ interface EnsureListingResult {
 }
 
 /**
- * Strictly READ-ONLY fetch of Marketplace_Listings/{LIST-RFID} used during
+ * Strictly READ-ONLY fetch of Marketplace_Listings/{LIST-FarmerID-RFID} used during
  * cloud reconciliation and verification so deleted listings are never resurrected.
  */
 async function fetchRemoteListingReadOnly(
+  farmerId: string,
   rfidTagId: string
 ): Promise<{ listing: MarketplaceListing | null; error?: string }> {
-  const listingId = buildListingId(rfidTagId);
+  const listingId = buildListingId(farmerId, rfidTagId);
   const listingRef = doc(collection(db, MARKETPLACE_COLLECTION), listingId);
 
   try {
@@ -733,9 +776,10 @@ async function fetchRemoteListingReadOnly(
 }
 
 /**
- * Writes or updates Marketplace_Listings/{LIST-RFID} ONLY during explicit queue uploads.
+ * Writes or updates Marketplace_Listings/{LIST-FarmerID-RFID} ONLY during explicit queue uploads.
  */
 async function ensureRemoteListingForProfile(
+  farmerId: string,
   goat: GoatProfile,
   options: {
     allowCreate: boolean;
@@ -743,7 +787,8 @@ async function ensureRemoteListingForProfile(
     explicitUpdate: boolean;
   }
 ): Promise<EnsureListingResult> {
-  const listingId = buildListingId(goat.RFID_TagID);
+  const rawRfid = goat.RFID_TagID.trim();
+  const listingId = buildListingId(farmerId, rawRfid);
   const listingRef = doc(collection(db, MARKETPLACE_COLLECTION), listingId);
   const nowIso = new Date().toISOString();
 
@@ -761,7 +806,7 @@ async function ensureRemoteListingForProfile(
 
       const newListing: MarketplaceListing = {
         ListingID: listingId,
-        RFID_TagID: goat.RFID_TagID,
+        RFID_TagID: rawRfid,
         Price: parsePrice(goat.price, 0),
         Status: normalizeMarketplaceStatus(goat.marketplaceStatus, 'Available'),
         ListedDate: goat.listedDate ?? goat.DateRecorded ?? nowIso,
@@ -782,7 +827,7 @@ async function ensureRemoteListingForProfile(
         ? rawExisting.RFID_TagID.trim()
         : '';
 
-    if (existingRfid && existingRfid !== goat.RFID_TagID) {
+    if (existingRfid && existingRfid !== rawRfid) {
       return {
         listing: null,
         wrote: false,
@@ -802,7 +847,7 @@ async function ensureRemoteListingForProfile(
 
     const targetListing: MarketplaceListing = {
       ListingID: listingId,
-      RFID_TagID: goat.RFID_TagID,
+      RFID_TagID: rawRfid,
       Price: options.explicitUpdate ? parsePrice(goat.price, 0) : existingPrice,
       Status: options.explicitUpdate
         ? normalizeMarketplaceStatus(goat.marketplaceStatus, 'Available')
@@ -842,13 +887,15 @@ interface DatabaseVerificationResult {
 
 /**
  * Confirms field-by-field that a local goat profile + marketplace listing
- * exactly matches the live documents saved in Firestore.
+ * exactly matches the live account-scoped documents saved in Firestore.
  */
 function verifyGoatAgainstDatabase(
   local: GoatProfile,
   remoteProfile: GoatProfile | undefined,
   remoteListing: MarketplaceListing | null | undefined,
   options: {
+    farmerId: string;
+    remoteProfileDocId?: string;
     hasPendingQueueItem: boolean;
     listingReadError?: string;
   }
@@ -862,6 +909,17 @@ function verifyGoatAgainstDatabase(
   if (!remoteProfile) {
     reasons.push('Profile not found in database');
     return { matches: false, reasons };
+  }
+
+  const expectedProfileDocId = buildProfileDocId(
+    options.farmerId,
+    local.RFID_TagID
+  );
+  if (
+    options.remoteProfileDocId !== undefined &&
+    options.remoteProfileDocId !== expectedProfileDocId
+  ) {
+    reasons.push('Profile document ID does not match account-scoped format');
   }
 
   if (local.RFID_TagID.trim() !== remoteProfile.RFID_TagID.trim()) {
@@ -922,7 +980,7 @@ function verifyGoatAgainstDatabase(
   } else if (!remoteListing) {
     reasons.push('Marketplace listing not found in database');
   } else {
-    const expectedListingId = buildListingId(local.RFID_TagID);
+    const expectedListingId = buildListingId(options.farmerId, local.RFID_TagID);
     if (remoteListing.ListingID !== expectedListingId) {
       reasons.push('Listing ID does not match database');
     }
@@ -1215,6 +1273,9 @@ export async function ingestBlePayloadToInventory(
 
       if (!goatRecord) continue;
 
+      // Always bind imported BLE records to the signed-in farmer account
+      goatRecord.FarmerID = farmerId;
+      goatRecord.listingId = buildListingId(farmerId, rfid);
       goatRecord.syncMismatchReasons = [
         'Queued from kiosk — waiting for database sync',
       ];
@@ -1307,7 +1368,7 @@ export async function upsertGoatFromApp(
         ...(nextHealthNotes ? { HealthNotes: nextHealthNotes } : {}),
         queueStatus: 'pending',
         recordId,
-        listingId: buildListingId(rfid),
+        listingId: buildListingId(farmerId, rfid),
         price: nextPrice,
         marketplaceStatus: nextStatus,
         listedDate: nowIso,
@@ -1372,12 +1433,13 @@ export async function upsertGoatFromApp(
     }
 
     const recordId = generateRecordUuid();
-    const listingId = target.listingId || buildListingId(rfid);
+    const listingId = buildListingId(farmerId, rfid);
 
     // Lightweight path: listing-only edit avoids rewriting Livestock_Profiles / photos
     if (!profileChanged && listingChanged) {
       const updatedGoat: GoatProfile = {
         ...target,
+        FarmerID: farmerId,
         listingId,
         price: nextPrice,
         marketplaceStatus: nextStatus,
@@ -1425,6 +1487,7 @@ export async function upsertGoatFromApp(
 
     const updatedGoat: GoatProfile = {
       ...target,
+      FarmerID: farmerId,
       GoatName: nextName,
       Breed: nextBreed,
       Weight: nextWeight,
@@ -1564,9 +1627,10 @@ export async function updateGoatMarketplaceListing(
 
 /**
  * Synchronizes all `pending` and `failed` queue records to Firestore's
- * `Livestock_Profiles/{RFID_TagID}`, `telemetry_logs`, and `Marketplace_Listings/{ListingID}`,
- * prunes local records deleted in Firestore, and verifies every remaining goat
- * field-by-field against the live database before marking it `Synced`.
+ * `Livestock_Profiles/{FarmerID}-{RFID_TagID}`, `telemetry_logs`, and
+ * `Marketplace_Listings/LIST-{FarmerID}-{RFID_TagID}`, prunes local records
+ * deleted in Firestore, and verifies every remaining goat field-by-field
+ * against the live database before marking it `Synced`.
  */
 export function syncPendingRecords(farmerId: string): Promise<SyncRunResult> {
   if (activeSyncPromise) {
@@ -1682,7 +1746,8 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
 
   for (const item of itemsToUpload) {
     const operation: SyncQueueOperation = item.operation ?? 'ble_ingest';
-    const profileRef = doc(profilesCol, item.RFID_TagID);
+    const profileDocId = buildProfileDocId(farmerId, item.RFID_TagID);
+    const profileRef = doc(profilesCol, profileDocId);
 
     // Drop follow-up edits if an earlier item already discovered this goat was deleted in Firestore
     if (
@@ -1731,7 +1796,7 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
         const existingSnap = await withTimeout(
           getDoc(profileRef),
           FIRESTORE_TIMEOUT_MS,
-          `Verify profile ${item.RFID_TagID} exists`
+          `Verify profile ${profileDocId} exists`
         );
 
         if (!existingSnap.exists()) {
@@ -1765,11 +1830,15 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
       }
 
       if (operation === 'listing_update') {
-        const listingResult = await ensureRemoteListingForProfile(item.payload, {
-          allowCreate: true,
-          allowRepair: true,
-          explicitUpdate: true,
-        });
+        const listingResult = await ensureRemoteListingForProfile(
+          farmerId,
+          item.payload,
+          {
+            allowCreate: true,
+            allowRepair: true,
+            explicitUpdate: true,
+          }
+        );
 
         if (listingResult.error || !listingResult.listing) {
           throw new Error(
@@ -1825,9 +1894,14 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
       }
 
       // Operations: 'ble_ingest' | 'profile_upsert'
-      const firestoreProfile = buildFirestoreProfile(item.payload, nowIso, {
-        includeEmptyImage: Boolean(item.isCreate),
-      });
+      const firestoreProfile = buildFirestoreProfile(
+        item.payload,
+        farmerId,
+        nowIso,
+        {
+          includeEmptyImage: Boolean(item.isCreate),
+        }
+      );
 
       const writePayload: Record<string, unknown> = { ...firestoreProfile };
       if (item.clearedFields && item.clearedFields.length > 0) {
@@ -1836,11 +1910,11 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
         }
       }
 
-      // 2a. Create or update canonical Livestock_Profiles/{RFID_TagID}
+      // 2a. Create or update account-scoped Livestock_Profiles/{FarmerID}-{RFID_TagID}
       await withTimeout(
         setDoc(profileRef, writePayload, { merge: true }),
         FIRESTORE_TIMEOUT_MS,
-        `Upload profile ${firestoreProfile.RFID_TagID}`
+        `Upload profile ${profileDocId}`
       );
 
       // Mark profileUploaded=true immediately so retries cannot resurrect if deleted in DB
@@ -1886,17 +1960,21 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
         );
       }
 
-      // 2c. Create or explicitly update Marketplace_Listings/{LIST-RFID}
+      // 2c. Create or explicitly update Marketplace_Listings/LIST-{FarmerID}-{RFID_TagID}
       // Only create a missing listing on new creates, BLE creates, or explicit listing edits
       const allowListingCreate =
         Boolean(item.isCreate) || Boolean(item.explicitListingUpdate);
 
-      const listingResult = await ensureRemoteListingForProfile(item.payload, {
-        allowCreate: allowListingCreate && !hasLaterPendingListingEdit,
-        allowRepair: allowListingCreate && !hasLaterPendingListingEdit,
-        explicitUpdate:
-          Boolean(item.explicitListingUpdate) && !hasLaterPendingListingEdit,
-      });
+      const listingResult = await ensureRemoteListingForProfile(
+        farmerId,
+        item.payload,
+        {
+          allowCreate: allowListingCreate && !hasLaterPendingListingEdit,
+          allowRepair: allowListingCreate && !hasLaterPendingListingEdit,
+          explicitUpdate:
+            Boolean(item.explicitListingUpdate) && !hasLaterPendingListingEdit,
+        }
+      );
 
       if (listingResult.error) {
         throw new Error(listingResult.error);
@@ -1969,7 +2047,7 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
         err instanceof Error ? err.message : 'Firestore write failed';
       lastUploadError = message;
       console.warn(
-        `[SyncQueue] Failed to upload ${operation} for ${item.RFID_TagID} (${item.recordId}):`,
+        `[SyncQueue] Failed to upload ${operation} for ${profileDocId} (${item.recordId}):`,
         message
       );
 
@@ -2007,6 +2085,7 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
   // 3. Strictly READ-ONLY pull of live Firestore Livestock_Profiles + Marketplace_Listings
   let remotePullSucceeded = false;
   const remoteProfileMap = new Map<string, GoatProfile>();
+  const remoteProfileDocIdMap = new Map<string, string>();
   const remoteListingMap = new Map<
     string,
     { listing: MarketplaceListing | null; error?: string }
@@ -2024,20 +2103,37 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
     snapshot.forEach((docSnap) => {
       const data = docSnap.data() as EdgeBleGoatRecord;
       const normalized = normalizeGoatRecord(data, farmerId, {
-        fallbackRfid: docSnap.id,
+        fallbackRfid: extractRfidFromProfileDocId(docSnap.id, farmerId),
         forceSyncStatus: false,
         queueStatus: 'pending',
         listingSyncPending: false,
       });
-      if (normalized) {
-        baseRemoteGoats.push(normalized);
+      if (!normalized) return;
+
+      const expectedDocId = buildProfileDocId(farmerId, normalized.RFID_TagID);
+      const isCanonicalDoc = docSnap.id === expectedDocId;
+      const existingDocId = remoteProfileDocIdMap.get(normalized.RFID_TagID);
+
+      // Prefer the canonical {FarmerID}-{RFID_TagID} doc if a legacy doc also exists
+      if (isCanonicalDoc || !existingDocId) {
+        remoteProfileDocIdMap.set(normalized.RFID_TagID, docSnap.id);
         remoteProfileMap.set(normalized.RFID_TagID, normalized);
+        const existingIdx = baseRemoteGoats.findIndex(
+          (g) => g.RFID_TagID === normalized.RFID_TagID
+        );
+        if (existingIdx !== -1) {
+          baseRemoteGoats[existingIdx] = normalized;
+        } else {
+          baseRemoteGoats.push(normalized);
+        }
       }
     });
 
-    // Concurrently read Marketplace_Listings/{LIST-RFID} without creating or mutating anything
+    // Concurrently read Marketplace_Listings/LIST-{FarmerID}-{RFID_TagID} without mutating anything
     const listingResults = await Promise.all(
-      baseRemoteGoats.map((goat) => fetchRemoteListingReadOnly(goat.RFID_TagID))
+      baseRemoteGoats.map((goat) =>
+        fetchRemoteListingReadOnly(farmerId, goat.RFID_TagID)
+      )
     );
 
     baseRemoteGoats.forEach((goat, idx) => {
@@ -2133,7 +2229,7 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
             ? localExisting!.ImageFile
             : remoteProfile.ImageFile,
           ...(preserveLocalImages ? { localImages: preserveLocalImages } : {}),
-          listingId: remoteListing?.ListingID ?? buildListingId(rfid),
+          listingId: remoteListing?.ListingID ?? buildListingId(farmerId, rfid),
           price: remoteListing ? remoteListing.Price : 0,
           marketplaceStatus: remoteListing ? remoteListing.Status : 'Available',
           ...(remoteListing?.ListedDate
@@ -2155,6 +2251,8 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
         remoteProfile,
         remoteListing,
         {
+          farmerId,
+          remoteProfileDocId: remoteProfileDocIdMap.get(rfid),
           hasPendingQueueItem: hasPending,
           listingReadError,
         }
