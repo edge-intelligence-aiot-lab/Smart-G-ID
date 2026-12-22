@@ -237,6 +237,7 @@ class PreparationScreen(ctk.CTkFrame):
 
     def cancel_action(self):
         self.controller.send_uart_command("CMD:CANCEL")
+        self.controller.reset_current_data()
         self.controller.show_frame("LandingScreen")
 
     def update_status(self, text):

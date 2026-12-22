@@ -193,5 +193,7 @@ class EditPromptScreen(ctk.CTkFrame):
         )
 
     def on_no(self):
-        # Cancel and go back to home
+        # Reset ESP32 back to WAIT_RFID, clear pre-loaded fields, and go home
+        self.controller.send_uart_command("CMD:CANCEL")
+        self.controller.reset_current_data()
         self.controller.show_frame("LandingScreen")

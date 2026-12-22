@@ -139,6 +139,7 @@ class SmartScaleApp(ctk.CTk):
         """Called by LoginScreen after BLE login replaces/updates local inventory."""
         self.active_account = result.get("account")
         self.reset_current_data()
+        self.send_uart_command("CMD:CANCEL")
         self.show_frame("LandingScreen")
 
     def logout(self):
@@ -232,6 +233,9 @@ class SmartScaleApp(ctk.CTk):
             "SyncQrScreen",
             "ScaleTestScreen",
         ):
+            # Release ESP32 from WAIT_TARE_CMD if a tag was tapped on an ignored screen
+            if line.startswith("RFID:"):
+                self.send_uart_command("CMD:CANCEL")
             return
 
         # --- NORMAL WORKFLOW MESSAGES ---
