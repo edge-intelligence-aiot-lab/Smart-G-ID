@@ -86,8 +86,9 @@ class CaptureScreen(ctk.CTkFrame):
         "switch_to_live_s",
         "frame_wait_s",
         "jpeg_write_s",
-        "verify_and_preview_s",
-        "capture_to_preview_s",
+        "verify_s",
+        "preview_render_s",
+        "capture_to_save_s",
         "latency_pass_2s",
         "overall_pass",
         "usb_dropout",
@@ -329,7 +330,7 @@ class CaptureScreen(ctk.CTkFrame):
 
             self.tel_primary_lbl = ctk.CTkLabel(
                 tel_row1,
-                text="Switch→Live: —  |  Capture→Preview: —  (target ≤ 2.00 s)",
+                text="Switch→Live: —  |  Capture→Save: —  (target ≤ 2.00 s)",
                 font=self.tel_val_font,
                 text_color=self.TEXT_PRIMARY,
                 anchor="w",
@@ -338,7 +339,7 @@ class CaptureScreen(ctk.CTkFrame):
 
             self.tel_breakdown_lbl = ctk.CTkLabel(
                 self.telemetry_box,
-                text="Grab: —  •  JPEG Write: —  •  Verify/Preview: —",
+                text="Grab: —  •  Write: —  •  Verify: —  •  Preview: —",
                 font=self.tel_mono_font,
                 text_color=self.TEXT_SECONDARY,
                 anchor="w",
@@ -646,8 +647,6 @@ class CaptureScreen(ctk.CTkFrame):
                 self._set_row_state(i, "error")
             elif self._angle_trial_counts.get(angle, 0) >= self.TARGET_TRIALS_PER_CAM:
                 self._set_row_state(i, "done")
-            elif self._angle_trial_counts.get(angle, 0) > 0:
-                self._set_row_state(i, "pending")
             else:
                 self._set_row_state(i, "pending")
 
@@ -821,8 +820,8 @@ class CaptureScreen(ctk.CTkFrame):
             badge="LOAD",
             badge_bg="#E2E8F0",
             badge_fg=self.TEXT_PRIMARY,
-            primary="Switch→Live: —  |  Capture→Preview: —  (target ≤ 2.00 s)",
-            breakdown="Grab: —  •  JPEG Write: —  •  Verify/Preview: —",
+            primary="Switch→Live: —  |  Capture→Save: —  (target ≤ 2.00 s)",
+            breakdown="Grab: —  •  Write: —  •  Verify: —  •  Preview: —",
             quality="Size: —  •  Res: —  •  Luma: —  •  Focus Var: —  •  Drops: 0",
         )
 
@@ -843,12 +842,13 @@ class CaptureScreen(ctk.CTkFrame):
         except Exception as e:
             print(f"[TEST 3A] Failed to append CSV row: {e}")
 
+        cs = f"{row['capture_to_save_s']}s" if row["capture_to_save_s"] != "" else "—"
         print(
             f"[TEST 3A] row#{row['trial_overall']} [sess#{row['session_trial']}] "
             f"{row['camera_slot']} (idx={row['camera_idx']}, t={row['angle_trial']}/{self.TARGET_TRIALS_PER_CAM}) | "
-            f"switch={row['switch_to_live_s']}s | cap->prev={row['capture_to_preview_s']}s "
+            f"switch={row['switch_to_live_s']}s | cap->save={cs} "
             f"[grab={row['frame_wait_s']}s, write={row['jpeg_write_s']}s, "
-            f"prev={row['verify_and_preview_s']}s] | "
+            f"verify={row['verify_s']}s, prev={row['preview_render_s']}s] | "
             f"size={row['file_size_bytes']}B | {row['width']}x{row['height']} | "
             f"focus={row['focus_laplacian_var']} | drop={row['usb_dropout']} | "
             f"blank={row['is_blank']} | corr={row['is_corrupted']} | "
@@ -879,9 +879,9 @@ class CaptureScreen(ctk.CTkFrame):
         )
 
         latencies = [
-            float(r["capture_to_preview_s"])
+            float(r["capture_to_save_s"])
             for r in cap_recs
-            if r["capture_to_preview_s"] != "" and not int(r["usb_dropout"])
+            if r["capture_to_save_s"] != "" and not int(r["usb_dropout"])
         ]
         mean_str = f"{(sum(latencies) / len(latencies)):.2f}s" if latencies else "—"
         max_str = f"{max(latencies):.2f}s" if latencies else "—"
@@ -903,16 +903,20 @@ class CaptureScreen(ctk.CTkFrame):
 
         recs = self._session_records
         cap_recs = [r for r in recs if r["action_type"] == "capture"]
+        valid_recs = [
+            r for r in cap_recs if r["capture_to_save_s"] != "" and not int(r["usb_dropout"])
+        ]
         total_n = len(cap_recs)
         passes = sum(1 for r in cap_recs if r["overall_pass"] == "PASS")
         dropouts = sum(int(r["usb_dropout"]) for r in recs)
         corrupted = sum(int(r["is_corrupted"]) for r in cap_recs)
         blank = sum(int(r["is_blank"]) for r in cap_recs)
-        lats = [
-            float(r["capture_to_preview_s"])
-            for r in cap_recs
-            if r["capture_to_preview_s"] != "" and not int(r["usb_dropout"])
-        ]
+
+        def avg_col(key):
+            vals = [float(r[key]) for r in valid_recs if r[key] != ""]
+            return (sum(vals) / len(vals)) if vals else 0.0
+
+        lats = [float(r["capture_to_save_s"]) for r in valid_recs]
         mean_lat = (sum(lats) / len(lats)) if lats else 0.0
         max_lat = max(lats) if lats else 0.0
         exit_ok = (
@@ -928,13 +932,23 @@ class CaptureScreen(ctk.CTkFrame):
         print(f"Master CSV      : {self._csv_path} (total rows now: {self._csv_total_rows})")
         print(f"Image Archive   : {self._test_images_dir}")
         print(f"Capture Trials  : {total_n} (target n = {self.TARGET_TOTAL_TRIALS})")
-        print(f"Mean / Max Lat  : {mean_lat:.3f} s / {max_lat:.3f} s (limit ≤ {self.LATENCY_THRESHOLD_S:.2f} s)")
+        print(f"Mean / Max C→S  : {mean_lat:.3f} s / {max_lat:.3f} s (limit ≤ {self.LATENCY_THRESHOLD_S:.2f} s)")
+        print(
+            f"Mean Breakdown  : grab={avg_col('frame_wait_s'):.3f}s + "
+            f"write={avg_col('jpeg_write_s'):.3f}s + "
+            f"verify={avg_col('verify_s'):.3f}s + "
+            f"preview={avg_col('preview_render_s'):.3f}s"
+        )
         print(f"USB Dropouts    : {dropouts}")
         print(f"Corrupted/Blank : {corrupted} / {blank}")
         print(f"Overall Verdict : {'PASS' if exit_ok else 'FAIL / INCOMPLETE'}")
         for angle in self.camera_angles:
             a_recs = [r for r in cap_recs if r["angle"] == angle]
-            a_lats = [float(r["capture_to_preview_s"]) for r in a_recs if not int(r["usb_dropout"])]
+            a_lats = [
+                float(r["capture_to_save_s"])
+                for r in a_recs
+                if r["capture_to_save_s"] != "" and not int(r["usb_dropout"])
+            ]
             a_pass = sum(1 for r in a_recs if r["overall_pass"] == "PASS")
             a_mean = f"{sum(a_lats)/len(a_lats):.3f}s" if a_lats else "—"
             a_max = f"{max(a_lats):.3f}s" if a_lats else "—"
@@ -1080,7 +1094,7 @@ class CaptureScreen(ctk.CTkFrame):
             badge_bg="#E2E8F0",
             badge_fg=self.TEXT_PRIMARY,
             primary=f"{slot_label}  |  Opening /dev/video{cam_idx}...",
-            breakdown="Grab: —  •  JPEG Write: —  •  Verify/Preview: —",
+            breakdown="Grab: —  •  Write: —  •  Verify: —  •  Preview: —",
             quality="Size: —  •  Res: —  •  Luma: —  •  Focus Var: —  •  Drops: 0",
         )
 
@@ -1191,13 +1205,15 @@ class CaptureScreen(ctk.CTkFrame):
                                 req = self._capture_request
                                 self._capture_request = None
                             if req and req["gen"] == gen:
+                                now_ts = time.perf_counter()
                                 self._safe_after(
                                     self._on_test_capture_ready,
                                     gen,
                                     {
                                         "req": req,
-                                        "t_frame": time.perf_counter(),
-                                        "t_written": time.perf_counter(),
+                                        "t_frame": now_ts,
+                                        "t_written": now_ts,
+                                        "t_verified": now_ts,
                                         "usb_dropout": 1,
                                         "dropped_frames": dropped_frames,
                                         "switch_s": switch_s,
@@ -1258,6 +1274,7 @@ class CaptureScreen(ctk.CTkFrame):
                         if not write_ok and write_err:
                             inspection["is_corrupted"] = 1
                             inspection["errors"].insert(0, write_err)
+                        t_verified = time.perf_counter()
 
                         self._safe_after(
                             self._on_test_capture_ready,
@@ -1266,6 +1283,7 @@ class CaptureScreen(ctk.CTkFrame):
                                 "req": req,
                                 "t_frame": t_frame,
                                 "t_written": t_written,
+                                "t_verified": t_verified,
                                 "usb_dropout": 0,
                                 "dropped_frames": dropped_frames,
                                 "switch_s": switch_s,
@@ -1325,7 +1343,7 @@ class CaptureScreen(ctk.CTkFrame):
             badge_bg=self.BRAND_TEAL_BORDER,
             badge_fg=self.BRAND_TEAL_HOVER,
             primary=f"Switch→Live: {switch_s:.3f}s  |  Press Capture Photo to time save",
-            breakdown="Grab: —  •  JPEG Write: —  •  Verify/Preview: —",
+            breakdown="Grab: —  •  Write: —  •  Verify: —  •  Preview: —",
             quality=f"Res: 1280×720 live  •  Drops: {dropped_frames}  •  Press Capture when framed",
         )
 
@@ -1373,8 +1391,9 @@ class CaptureScreen(ctk.CTkFrame):
             "switch_to_live_s": f"{switch_s:.3f}",
             "frame_wait_s": "",
             "jpeg_write_s": "",
-            "verify_and_preview_s": "",
-            "capture_to_preview_s": "",
+            "verify_s": "",
+            "preview_render_s": "",
+            "capture_to_save_s": "",
             "latency_pass_2s": "FAIL",
             "overall_pass": "FAIL",
             "usb_dropout": 1,
@@ -1445,6 +1464,7 @@ class CaptureScreen(ctk.CTkFrame):
         t_click = req["t_click"]
         t_frame = payload["t_frame"]
         t_written = payload["t_written"]
+        t_verified = payload["t_verified"]
         usb_dropout = int(payload["usb_dropout"])
         dropped_frames = int(payload["dropped_frames"])
         switch_s = float(payload["switch_s"])
@@ -1466,21 +1486,39 @@ class CaptureScreen(ctk.CTkFrame):
         self.update_idletasks()
         t_preview_done = time.perf_counter()
 
-        frame_wait_s = max(0.0, t_frame - t_click)
-        jpeg_write_s = max(0.0, t_written - t_frame)
-        verify_and_preview_s = max(0.0, t_preview_done - t_written)
-        total_s = max(0.0, t_preview_done - t_click)
+        # Component latencies rounded to ms, then totaled so CSV columns sum exactly
+        if usb_dropout:
+            frame_wait_s = jpeg_write_s = verify_s = preview_render_s = total_s = None
+            frame_wait_str = jpeg_write_str = verify_str = preview_render_str = total_str = ""
+        else:
+            frame_wait_s = round(max(0.0, t_frame - t_click), 3)
+            jpeg_write_s = round(max(0.0, t_written - t_frame), 3)
+            verify_s = round(max(0.0, t_verified - t_written), 3)
+            preview_render_s = round(max(0.0, t_preview_done - t_verified), 3)
+            total_s = round(frame_wait_s + jpeg_write_s + verify_s + preview_render_s, 3)
+
+            frame_wait_str = f"{frame_wait_s:.3f}"
+            jpeg_write_str = f"{jpeg_write_s:.3f}"
+            verify_str = f"{verify_s:.3f}"
+            preview_render_str = f"{preview_render_s:.3f}"
+            total_str = f"{total_s:.3f}"
 
         latency_pass = (
             (not usb_dropout)
             and (not insp["is_corrupted"])
+            and (total_s is not None)
             and (total_s <= self.LATENCY_THRESHOLD_S)
         )
         overall_pass = latency_pass and (not insp["is_blank"])
 
         # Update per-angle trial counters (target: 5 per camera)
         self._angle_trial_counts[angle] = req["angle_trial"]
-        self._angle_last_badge[angle] = f"{total_s:.2f}s" if overall_pass else "FAIL"
+        if usb_dropout:
+            self._angle_last_badge[angle] = "DROP"
+        elif overall_pass:
+            self._angle_last_badge[angle] = f"{total_s:.2f}s"
+        else:
+            self._angle_last_badge[angle] = "FAIL"
 
         # Outside the timed critical path: copy verified JPEG to canonical profile folder
         canonical_path = os.path.join(self.save_dir, f"{self._session_rfid}_{angle}.jpg")
@@ -1495,8 +1533,13 @@ class CaptureScreen(ctk.CTkFrame):
             self.current_img_path = req["trial_path"]
 
         err_detail = "; ".join(insp["errors"])
-        if (not usb_dropout) and (not insp["is_corrupted"]) and total_s > self.LATENCY_THRESHOLD_S:
-            extra = f"Latency {total_s:.3f}s > {self.LATENCY_THRESHOLD_S:.2f}s"
+        if (
+            (not usb_dropout)
+            and (not insp["is_corrupted"])
+            and total_s is not None
+            and total_s > self.LATENCY_THRESHOLD_S
+        ):
+            extra = f"Capture-to-save {total_s:.3f}s > {self.LATENCY_THRESHOLD_S:.2f}s"
             err_detail = f"{err_detail}; {extra}" if err_detail else extra
 
         row = {
@@ -1512,10 +1555,11 @@ class CaptureScreen(ctk.CTkFrame):
             "angle_trial": req["angle_trial"],
             "action_type": req["action_type"],
             "switch_to_live_s": f"{switch_s:.3f}",
-            "frame_wait_s": f"{frame_wait_s:.3f}",
-            "jpeg_write_s": f"{jpeg_write_s:.3f}",
-            "verify_and_preview_s": f"{verify_and_preview_s:.3f}",
-            "capture_to_preview_s": f"{total_s:.3f}",
+            "frame_wait_s": frame_wait_str,
+            "jpeg_write_s": jpeg_write_str,
+            "verify_s": verify_str,
+            "preview_render_s": preview_render_str,
+            "capture_to_save_s": total_str,
             "latency_pass_2s": "PASS" if latency_pass else "FAIL",
             "overall_pass": "PASS" if overall_pass else "FAIL",
             "usb_dropout": usb_dropout,
@@ -1529,30 +1573,40 @@ class CaptureScreen(ctk.CTkFrame):
             "is_corrupted": insp["is_corrupted"],
             "is_blank": insp["is_blank"],
             "error_detail": err_detail,
-            "image_path": req["trial_path"],
+            "image_path": req["trial_path"] if not usb_dropout else "",
             "operator_note": "",
         }
         self._log_test_record(row)
 
         kb = insp["file_size_bytes"] / 1024.0
-        self._update_telemetry_strip(
-            badge="PASS" if overall_pass else "FAIL",
-            badge_bg="#059669" if overall_pass else self.ERROR_BORDER,
-            badge_fg="#FFFFFF",
-            primary=(
-                f"Switch: {switch_s:.3f}s  |  Cap→Prev: {total_s:.3f}s "
-                f"(≤ {self.LATENCY_THRESHOLD_S:.2f}s)  •  Trial {req['angle_trial']}/{self.TARGET_TRIALS_PER_CAM}"
-            ),
-            breakdown=(
-                f"Grab: {frame_wait_s:.3f}s  •  Write: {jpeg_write_s:.3f}s  •  "
-                f"Verify/Prev: {verify_and_preview_s:.3f}s"
-            ),
-            quality=(
-                f"Size: {kb:.1f}KB  •  {insp['width']}×{insp['height']}  •  "
-                f"Luma: {insp['mean_luma']:.0f}/{insp['std_luma']:.0f}  •  "
-                f"Focus: {insp['focus_laplacian_var']:.1f}  •  Drops: {dropped_frames}"
-            ),
-        )
+        if usb_dropout:
+            self._update_telemetry_strip(
+                badge="DROP",
+                badge_bg=self.ERROR_BORDER,
+                badge_fg="#FFFFFF",
+                primary=f"{self.TEST_3A_LABELS[angle]}  |  USB dropout during capture",
+                breakdown="Grab: —  •  Write: —  •  Verify: —  •  Preview: —",
+                quality=f"USB Dropout: 1  •  Dropped frames: {dropped_frames}",
+            )
+        else:
+            self._update_telemetry_strip(
+                badge="PASS" if overall_pass else "FAIL",
+                badge_bg="#059669" if overall_pass else self.ERROR_BORDER,
+                badge_fg="#FFFFFF",
+                primary=(
+                    f"Switch: {switch_s:.3f}s  |  Cap→Save: {total_s:.3f}s "
+                    f"(≤ {self.LATENCY_THRESHOLD_S:.2f}s)  •  Trial {req['angle_trial']}/{self.TARGET_TRIALS_PER_CAM}"
+                ),
+                breakdown=(
+                    f"Grab:{frame_wait_s:.3f}s  •  Write:{jpeg_write_s:.3f}s  •  "
+                    f"Verify:{verify_s:.3f}s  •  Prev:{preview_render_s:.3f}s"
+                ),
+                quality=(
+                    f"Size: {kb:.1f}KB  •  {insp['width']}×{insp['height']}  •  "
+                    f"Luma: {insp['mean_luma']:.0f}/{insp['std_luma']:.0f}  •  "
+                    f"Focus: {insp['focus_laplacian_var']:.1f}  •  Drops: {dropped_frames}"
+                ),
+            )
 
         if overall_pass:
             state = "done" if req["angle_trial"] >= self.TARGET_TRIALS_PER_CAM else "active"
