@@ -240,13 +240,24 @@ class SmartScaleApp(ctk.CTk):
 
         # --- NORMAL WORKFLOW MESSAGES ---
         if line.startswith("RFID:"):
-            self.current_rfid = line.split(":")[1]
+            # Ignore stray RFID taps while an intake/edit workflow is already in progress
+            if self.current_frame_name in (
+                "EditPromptScreen",
+                "PreparationScreen",
+                "ProfileScreen",
+                "CaptureScreen",
+            ):
+                self.send_uart_command("CMD:CANCEL")
+                return
+
+            rfid_id = line.split(":", 1)[1].strip()
+            self.current_rfid = rfid_id
 
             if self.check_rfid_exists(self.current_rfid):
                 self.show_frame("EditPromptScreen")
             else:
                 self.reset_current_data()
-                self.current_rfid = line.split(":")[1]
+                self.current_rfid = rfid_id
                 self.show_frame("PreparationScreen")
                 self.send_uart_command("CMD:TARE")
                 self.frames["PreparationScreen"].update_status(
@@ -254,22 +265,30 @@ class SmartScaleApp(ctk.CTk):
                 )
 
         elif line == "STATUS:TARING":
+            if self.current_frame_name != "PreparationScreen":
+                return
             self.frames["PreparationScreen"].update_status(
                 "⏳ Zeroing the scale... Do not touch platform."
             )
 
         elif line == "STATUS:TARE_DONE":
+            if self.current_frame_name != "PreparationScreen":
+                return
             self.frames["PreparationScreen"].update_status(
                 "🐐 *** TARE COMPLETE ***\n>>> YOU CAN NOW PLACE THE GOAT <<<"
             )
 
         elif line == "STATUS:WEIGHING":
+            if self.current_frame_name != "PreparationScreen":
+                return
             self.frames["PreparationScreen"].update_status(
                 "⚖️ Goat detected! Calculating precise weight..."
             )
 
         elif line.startswith("WEIGHT:"):
-            self.current_weight = line.split(":")[1]
+            if self.current_frame_name != "PreparationScreen":
+                return
+            self.current_weight = line.split(":", 1)[1].strip()
             self.frames["ProfileScreen"].set_weight(self.current_weight)
             self.show_frame("ProfileScreen")
 
