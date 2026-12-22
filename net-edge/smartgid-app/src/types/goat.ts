@@ -1,5 +1,8 @@
 // smartgid-app/src/types/goat.ts
 
+export const PAYMENT_LOCK_DEFAULT_MINUTES = 120; // 2 hours
+export const PAYMENT_LOCK_DEV_MINUTES = 2; // Quick expiry window for dev/testing
+
 export type CameraAngle = 'Face' | 'LeftSide' | 'RightSide' | 'Rear';
 
 export const CAMERA_ANGLE_ORDER: CameraAngle[] = [
@@ -26,6 +29,54 @@ export const MARKETPLACE_STATUS_OPTIONS: readonly MarketplaceStatus[] = [
   'Pending',
   'Sold',
 ] as const;
+
+export type SaleChannel = 'online_portal' | 'direct_farmer';
+
+export type TransactionStatus =
+  | 'requested'
+  | 'awaiting_payment'
+  | 'paid'
+  | 'completed'
+  | 'declined'
+  | 'cancelled'
+  | 'expired';
+
+export const TRANSACTION_STATUS_OPTIONS: readonly TransactionStatus[] = [
+  'requested',
+  'awaiting_payment',
+  'paid',
+  'completed',
+  'declined',
+  'cancelled',
+  'expired',
+] as const;
+
+export type PaymentProvider =
+  | 'simulated_gcash'
+  | 'simulated_maya'
+  | 'simulated_bank'
+  | 'direct_cash';
+
+export type PayoutMethod = 'GCash' | 'Maya' | 'Bank';
+
+export interface FarmerPayoutSettings {
+  FarmerID: string;
+  Method: PayoutMethod;
+  AccountName: string;
+  AccountNumber: string;
+  BankName?: string;
+  UpdatedAt: string;
+}
+
+export interface Buyer {
+  BuyerID: string;
+  FullName: string;
+  Email: string;
+  ContactNumber: string;
+  Location: string;
+  CreatedAt: string;
+  UpdatedAt: string;
+}
 
 export type RecordSyncStatus = 'pending' | 'syncing' | 'synced' | 'failed';
 
@@ -67,7 +118,75 @@ export interface MarketplaceListing {
   Price: number;
   Status: MarketplaceStatus;
   ListedDate?: string;
+  /** Optional per-goat override allowing the farmer to disable online checkout for this listing */
+  AllowOnlinePayment?: boolean;
+  /** Server-managed: ID of the currently approved transaction holding a payment lock */
+  ActiveTransactionId?: string | null;
+  /** Server-managed: Agreed price frozen when the farmer approved online payment */
+  LockedPrice?: number | null;
+  /** Server-managed: ISO timestamp when the active payment lock expires */
+  PaymentExpiresAt?: string | null;
+  /** Server-managed: Channel through which the goat was sold */
+  SaleChannel?: SaleChannel | null;
+  /** Server-managed: ID of the finalized winning transaction */
+  SoldTransactionId?: string | null;
+  /** Server-managed: ISO timestamp when the sale was finalized */
+  SoldAt?: string | null;
 }
+
+/**
+ * Canonical Firestore document contract for Transactions/{transactionId}
+ * (matches cloud-edge database.ts).
+ */
+export interface Transaction {
+  TransactionID: string;
+  ListingID: string; // `LIST-{FarmerID}-{RFID_TagID}`
+  ProfileDocID: string; // `{FarmerID}-{RFID_TagID}`
+  FarmerID: string;
+  RFID_TagID: string;
+  /** Firebase Auth UID of buyer, or `null` for external/walk-in direct sales */
+  BuyerID: string | null;
+  BuyerName: string;
+  BuyerPhone: string;
+  BuyerEmail?: string;
+  BuyerLocation?: string;
+  BuyerMessage?: string;
+  SaleChannel: SaleChannel;
+  Status: TransactionStatus;
+  ListedPrice: number;
+  AgreedPrice: number;
+  GoatNameSnapshot: string;
+  WeightSnapshot?: number;
+  ImageSnapshot?: string;
+  /** Farmer lead-tracking toggle inside net-edge */
+  FarmerContacted?: boolean;
+  FarmerContactedAt?: string | null;
+  PaymentProvider?: PaymentProvider | null;
+  PaymentReference?: string | null;
+  PaymentExpiresAt?: string | null;
+  CreatedAt: string; // Server-generated ISO timestamp (authoritative FIFO sort key)
+  ApprovedAt?: string | null;
+  PaidAt?: string | null;
+  CompletedAt?: string | null;
+  DeclinedAt?: string | null;
+  CancelledAt?: string | null;
+  DeclineReason?: string | null;
+}
+
+/**
+ * Selection submitted from the farmer's "Who Bought It?" modal on direct sales.
+ */
+export interface DirectSaleBuyerSelection {
+  winningTransactionId: string | null;
+  agreedPrice?: number;
+  externalBuyerName?: string;
+  externalBuyerPhone?: string;
+}
+
+/**
+ * Offline cache map grouping FIFO-ordered buyer requests by `ListingID`.
+ */
+export type CachedListingTransactionsMap = Record<string, Transaction[]>;
 
 /**
  * Editable marketplace listing fields submitted from GoatDetailModal.
@@ -75,6 +194,7 @@ export interface MarketplaceListing {
 export interface MarketplaceListingUpdateInput {
   price: number;
   status: MarketplaceStatus;
+  allowOnlinePayment?: boolean;
 }
 
 /**
@@ -91,6 +211,7 @@ export interface GoatRecordUpsertInput {
   HealthNotes?: string;
   price: number;
   marketplaceStatus: MarketplaceStatus;
+  allowOnlinePayment?: boolean;
 }
 
 /**
@@ -111,6 +232,16 @@ export interface GoatProfile extends LivestockProfile {
   price?: number;
   marketplaceStatus?: MarketplaceStatus;
   listedDate?: string;
+  allowOnlinePayment?: boolean;
+  /** Local-only mirror of server-managed payment lock & sale state */
+  activeTransactionId?: string | null;
+  lockedPrice?: number | null;
+  paymentExpiresAt?: string | null;
+  saleChannel?: SaleChannel | null;
+  soldTransactionId?: string | null;
+  soldAt?: string | null;
+  /** Local-only cached count of active (`requested` / `awaiting_payment`) buyer requests */
+  openRequestCount?: number;
   /** True when local price/status edits are waiting to sync to Marketplace_Listings */
   listingSyncPending?: boolean;
   /** True when no Marketplace_Listings/LIST-{FarmerID}-{RFID_TagID} document exists in Firestore */
@@ -174,6 +305,21 @@ export interface EdgeBleGoatRecord {
   Status?: MarketplaceStatus | string;
   listedDate?: unknown;
   ListedDate?: unknown;
+  allowOnlinePayment?: boolean;
+  AllowOnlinePayment?: boolean;
+  activeTransactionId?: string | null;
+  ActiveTransactionId?: string | null;
+  lockedPrice?: number | null;
+  LockedPrice?: number | null;
+  paymentExpiresAt?: string | null;
+  PaymentExpiresAt?: string | null;
+  saleChannel?: SaleChannel | null;
+  SaleChannel?: SaleChannel | null;
+  soldTransactionId?: string | null;
+  SoldTransactionId?: string | null;
+  soldAt?: string | null;
+  SoldAt?: string | null;
+  openRequestCount?: number;
   listingSyncPending?: boolean;
   listingMissingInCloud?: boolean;
   [key: string]: unknown;
