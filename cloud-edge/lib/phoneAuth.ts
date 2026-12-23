@@ -40,6 +40,16 @@ export function phoneToSyntheticEmail(raw: string): string {
 }
 
 /**
+ * Extracts a formatted E.164 phone number (`+639XXXXXXXXX`) from a synthetic auth email.
+ * Returns `""` if the email is not a Smart G-ID synthetic phone email.
+ */
+export function syntheticEmailToPhone(email?: string | null): string {
+  if (!email) return "";
+  const match = email.trim().toLowerCase().match(/^(639\d{9})@smartgid\.app$/);
+  return match ? `+${match[1]}` : "";
+}
+
+/**
  * Validates that the PIN is strictly 6 numeric digits (satisfies Firebase's 6-char minimum).
  */
 export function isValidPin(pin: string): boolean {

@@ -1,28 +1,27 @@
+// cloud-edge/types/database.ts
+
 export const PAYMENT_LOCK_DEFAULT_MINUTES = 120; // 2 hours
 export const PAYMENT_LOCK_DEV_MINUTES = 2; // Quick expiry window for dev/testing
 
 export interface Farmer {
   FarmerID: string;
   FullName: string;
+  /** Always publicly visible so buyers can call/text before or during checkout */
   ContactNumber: string;
   FarmLocation: string;
   CreatedAt?: string;
-  /** True when the farmer has configured payout details and accepts online checkout */
-  OnlinePaymentsEnabled?: boolean;
+  /** True when the farmer has saved a valid GCash receiver at `Farmers/{uid}/private/payout` */
+  PayoutConfigured?: boolean;
 }
 
 /**
- * Public-safe farmer payload returned by marketplace browse/detail queries.
- * `ContactNumber` is intentionally omitted until a logged-in buyer submits "Request to Buy".
+ * System Limitation: Only GCash is supported as a farmer payout receiver in this release.
+ * Maya, Bank Transfers, Cards, and Cash/Walk-in direct sales are intentionally excluded.
  */
-export interface PublicFarmer extends Omit<Farmer, 'ContactNumber'> {
-  ContactNumber?: string;
-}
-
-export type PayoutMethod = 'GCash' | 'Maya' | 'Bank';
+export type PayoutMethod = 'GCash';
 
 /**
- * Private farmer payout record stored at `Farmers/{farmerId}/private/payout`.
+ * Required private farmer payout record stored at `Farmers/{farmerId}/private/payout`.
  * Never exposed in public marketplace queries.
  */
 export interface FarmerPayoutSettings {
@@ -30,7 +29,6 @@ export interface FarmerPayoutSettings {
   Method: PayoutMethod;
   AccountName: string;
   AccountNumber: string;
-  BankName?: string;
   UpdatedAt: string;
 }
 
@@ -68,7 +66,7 @@ export interface LivestockProfile {
 
 export type MarketplaceStatus = 'Available' | 'Sold' | 'Pending';
 
-export type SaleChannel = 'online_portal' | 'direct_farmer';
+export type SaleChannel = 'online_portal';
 
 export type TransactionStatus =
   | 'requested'
@@ -94,11 +92,7 @@ export const ACTIVE_TRANSACTION_STATUSES: readonly TransactionStatus[] = [
   'awaiting_payment',
 ] as const;
 
-export type PaymentProvider =
-  | 'simulated_gcash'
-  | 'simulated_maya'
-  | 'simulated_bank'
-  | 'direct_cash';
+export type PaymentProvider = 'simulated_gcash';
 
 export interface MarketplaceListing {
   ListingID: string; // `LIST-{FarmerID}-{RFID_TagID}`
@@ -106,15 +100,13 @@ export interface MarketplaceListing {
   Price: number;
   Status: MarketplaceStatus;
   ListedDate?: string;
-  /** Optional per-goat override allowing the farmer to disable online checkout for this listing */
-  AllowOnlinePayment?: boolean;
   /** Server-managed: ID of the currently approved transaction holding a payment lock */
   ActiveTransactionId?: string | null;
   /** Server-managed: Agreed price frozen when the farmer approved online payment */
   LockedPrice?: number | null;
   /** Server-managed: ISO timestamp when the active payment lock expires */
   PaymentExpiresAt?: string | null;
-  /** Server-managed: Channel through which the goat was sold */
+  /** Server-managed: Always 'online_portal' once sold */
   SaleChannel?: SaleChannel | null;
   /** Server-managed: ID of the finalized winning transaction */
   SoldTransactionId?: string | null;
@@ -123,7 +115,7 @@ export interface MarketplaceListing {
 }
 
 /**
- * Immutable FIFO buyer request & sale record stored at `Transactions/{transactionId}`.
+ * Immutable FIFO buyer request & online sale record stored at `Transactions/{transactionId}`.
  */
 export interface Transaction {
   TransactionID: string;
@@ -131,8 +123,8 @@ export interface Transaction {
   ProfileDocID: string; // `{FarmerID}-{RFID_TagID}`
   FarmerID: string;
   RFID_TagID: string;
-  /** Firebase Auth UID of buyer, or `null` for external/walk-in direct sales */
-  BuyerID: string | null;
+  /** Firebase Auth UID of the authenticated buyer */
+  BuyerID: string;
   BuyerName: string;
   BuyerPhone: string;
   BuyerEmail?: string;
@@ -145,7 +137,7 @@ export interface Transaction {
   GoatNameSnapshot: string;
   WeightSnapshot?: number;
   ImageSnapshot?: string;
-  /** Farmer lead-tracking toggle inside net-edge */
+  /** Farmer coordination contact-tracking flag inside net-edge */
   FarmerContacted?: boolean;
   FarmerContactedAt?: string | null;
   PaymentProvider?: PaymentProvider | null;
@@ -194,7 +186,7 @@ export function profileDocIdFromListingId(listingId: string): string {
 
 /**
  * Normalizes Philippine mobile numbers (`0917...`, `63917...`, `+63917...`)
- * into canonical `+639XXXXXXXXX` format for deduplication and 1-tap dialing.
+ * into canonical `+639XXXXXXXXX` format for deduplication, GCash validation, and 1-tap dialing.
  */
 export function normalizePhPhoneNumber(raw: string): string {
   const digits = raw.replace(/\D/g, '');
@@ -211,6 +203,27 @@ export function normalizePhPhoneNumber(raw: string): string {
 }
 
 /**
+ * Validates that a farmer's private payout record satisfies the mandatory
+ * GCash-only receiver rules enforced in `firestore.rules`.
+ */
+export function isValidGcashPayoutSettings(
+  data: Partial<FarmerPayoutSettings> | null | undefined
+): data is FarmerPayoutSettings {
+  if (!data) return false;
+  if (data.Method !== 'GCash') return false;
+
+  const accountName =
+    typeof data.AccountName === 'string' ? data.AccountName.trim() : '';
+  const accountNumber =
+    typeof data.AccountNumber === 'string' ? data.AccountNumber.trim() : '';
+
+  if (!accountName || accountName.length > 120) return false;
+  if (!accountNumber || accountNumber.length > 40) return false;
+
+  return true;
+}
+
+/**
  * Checks whether a listing currently holds a non-expired online payment lock.
  */
 export function isPaymentLockActive(
@@ -224,21 +237,13 @@ export function isPaymentLockActive(
   return expiresMs > nowMs;
 }
 
-// Composite / Joined types for public directory workflows
+// Composite / Joined type for marketplace views (farmer ContactNumber always included)
 export interface ListingWithProfile extends MarketplaceListing {
   profile: LivestockProfile | null;
   farmer: Farmer | null;
 }
 
-/**
- * Public-safe listing join used once Phase 2 strips `ContactNumber` from unrequested views.
- */
-export interface PublicListingWithProfile extends MarketplaceListing {
-  profile: LivestockProfile | null;
-  farmer: PublicFarmer | null;
-}
-
-// Client-side local storage interaction tracking (retained for backwards compatibility until Phase 3 cleanup)
+// Client-side local storage interaction tracking (retained for backwards compatibility)
 export interface ContactInteraction {
   goatId: string;
   goatName: string;
@@ -253,7 +258,7 @@ export interface ContactInteraction {
   timestamp: string; // ISO 8601 string
 }
 
-// --- Phase 2 Order & Simulated Payment API Contracts ---
+// --- Phase 2 Order & Simulated GCash Payment API Contracts ---
 
 export interface CreateOrderRequestInput {
   listingId: string;
@@ -278,22 +283,10 @@ export interface DeclineOrderInput {
   reason?: string;
 }
 
-export interface MarkSoldDirectInput {
-  listingId: string;
-  /** Existing TransactionID from the FIFO queue, or `null` for walk-in/external buyer */
-  winningTransactionId: string | null;
-  agreedPrice?: number;
-  externalBuyerName?: string;
-  externalBuyerPhone?: string;
-}
-
 export interface SimulatePaymentInput {
   transactionId: string;
   outcome: 'success' | 'failed' | 'cancel';
-  provider: Extract<
-    PaymentProvider,
-    'simulated_gcash' | 'simulated_maya' | 'simulated_bank'
-  >;
+  provider: PaymentProvider;
 }
 
 // Payload contract received from ESP32-S3 or Raspberry Pi edge devices
