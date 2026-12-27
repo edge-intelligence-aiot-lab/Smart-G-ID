@@ -664,6 +664,7 @@ function InventoryScreen() {
     if (!farmerId) return;
     setScannerOpen(false);
     setErrorBanner(null);
+    setSuccessBanner(null);
 
     // --- PHONE -> PI LOGIN MODE ---
     if (qr.type === 'login') {
@@ -702,18 +703,60 @@ function InventoryScreen() {
       return;
     }
 
-    // --- PI -> PHONE SYNC MODE ---
+    // --- PI -> PHONE SYNC MODE (Delta-Aware) ---
     setBusyStatus(`Connecting to ${qr.deviceId}...`);
 
     try {
       const payload = await fetchPayloadFromEdgeDevice(qr, setBusyStatus);
-      setBusyStatus('Saving & Queueing Goat Records...');
+      const isDelta = payload.syncMode === 'delta';
+      const incomingCount = Array.isArray(payload.goats)
+        ? payload.goats.length
+        : Array.isArray(payload.inventory)
+        ? payload.inventory.length
+        : isDelta
+        ? 0
+        : 1;
+      const skippedCount =
+        typeof payload.skippedCount === 'number' && payload.skippedCount > 0
+          ? payload.skippedCount
+          : 0;
+
+      setBusyStatus(
+        incomingCount === 0
+          ? 'Kiosk is up to date — Verifying cloud status...'
+          : `Saving ${incomingCount} updated ${
+              incomingCount === 1 ? 'goat' : 'goats'
+            }...`
+      );
+
       const result = await ingestBlePayloadToInventory(
         payload,
         qr.deviceId,
         farmerId
       );
       applySyncResult(result);
+
+      if (incomingCount === 0) {
+        setSuccessBanner(
+          skippedCount > 0
+            ? `Kiosk is already up to date (${skippedCount} unchanged ${
+                skippedCount === 1 ? 'goat' : 'goats'
+              } skipped).`
+            : 'Kiosk is already up to date (no new goat records).'
+        );
+      } else if (skippedCount > 0) {
+        setSuccessBanner(
+          `Synced ${incomingCount} updated ${
+            incomingCount === 1 ? 'goat' : 'goats'
+          } (${skippedCount} unchanged skipped).`
+        );
+      } else {
+        setSuccessBanner(
+          `Synced ${incomingCount} ${
+            incomingCount === 1 ? 'goat' : 'goats'
+          } from ${qr.deviceId}.`
+        );
+      }
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'BLE transfer failed.';

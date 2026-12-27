@@ -319,6 +319,7 @@ class SmartScaleApp(ctk.CTk):
             "breed": self.current_breed,
             "health": self.current_health,
             "date_saved": timestamp,
+            "sync_dirty": True,
         }
         if isinstance(self.active_account, dict):
             account_id = (
@@ -329,10 +330,10 @@ class SmartScaleApp(ctk.CTk):
             if account_id:
                 profile_data["account_id"] = str(account_id)
 
-        with open(os.path.join(save_dir, "profile.json"), "w") as f:
+        with open(os.path.join(save_dir, "profile.json"), "w", encoding="utf-8") as f:
             json.dump(profile_data, f, indent=4)
 
-        print(f"JSON Profile saved to: {save_dir}")
+        print(f"JSON Profile saved to: {save_dir} (sync_dirty=True)")
         self.reset_current_data()
 
     def show_frame(self, cont_name):

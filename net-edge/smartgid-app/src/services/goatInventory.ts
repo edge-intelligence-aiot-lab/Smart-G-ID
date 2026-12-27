@@ -1351,11 +1351,19 @@ export async function ingestBlePayloadToInventory(
   deviceId: string,
   farmerId: string
 ): Promise<SyncRunResult> {
+  const isDeltaEnvelope = payload.syncMode === 'delta';
   const incomingRaw: EdgeBleGoatRecord[] = Array.isArray(payload.goats)
     ? (payload.goats as EdgeBleGoatRecord[])
     : Array.isArray(payload.inventory)
     ? (payload.inventory as EdgeBleGoatRecord[])
+    : isDeltaEnvelope
+    ? []
     : [payload as EdgeBleGoatRecord];
+
+  // 0-change delta sync: skip redundant AsyncStorage rewrites and proceed to cloud verification
+  if (incomingRaw.length === 0) {
+    return syncPendingRecords(farmerId);
+  }
 
   await withStorageLock(async () => {
     const existingGoats = await loadLocalGoats(farmerId);
@@ -1364,6 +1372,7 @@ export async function ingestBlePayloadToInventory(
     );
     const queue = await loadSyncQueue(farmerId);
     const collectedAt = new Date().toISOString();
+    let ingestedCount = 0;
 
     for (const item of incomingRaw) {
       const rfid = String(item.RFID_TagID ?? item.id ?? item.rfid ?? '').trim();
@@ -1398,6 +1407,7 @@ export async function ingestBlePayloadToInventory(
         'Queued from kiosk — waiting for database sync',
       ];
       goatMap.set(rfid, goatRecord);
+      ingestedCount += 1;
 
       queue.push({
         recordId,
@@ -1413,6 +1423,10 @@ export async function ingestBlePayloadToInventory(
         recordTelemetry: true,
         explicitListingUpdate,
       });
+    }
+
+    if (ingestedCount === 0) {
+      return;
     }
 
     const updatedGoats = Array.from(goatMap.values()).sort((a, b) =>

@@ -295,6 +295,9 @@ class BleSyncServer:
         self._status_callback = None
         self._complete_callback = None
 
+        # Snapshot of (profile_path, date_saved) awaiting phone ACK before clearing sync_dirty
+        self._pending_ack_profiles = []
+
         self._login_buffer = bytearray()
         self._login_last_kb = 0
 
@@ -403,6 +406,7 @@ class BleSyncServer:
                 "transfer_end": None,
                 "apply_done": None,
                 "goats": 0,
+                "skipped_goats": 0,
                 "payload_bytes": 0,
                 "chunks": 0,
                 "mtu": None,
@@ -421,6 +425,7 @@ class BleSyncServer:
             self._timing["transfer_end"] = None
             self._timing["apply_done"] = None
             self._timing["goats"] = 0
+            self._timing["skipped_goats"] = 0
             self._timing["payload_bytes"] = 0
             self._timing["chunks"] = 0
             self._timing["mtu"] = None
@@ -455,6 +460,8 @@ class BleSyncServer:
             "phase": t.get("phase", "waiting_scan"),
             "session_elapsed_s": max(0.0, now - session_start),
             "handoff_elapsed_s": max(0.0, now - auth_start) if auth_start else 0.0,
+            "goats": t.get("goats", 0),
+            "skipped_goats": t.get("skipped_goats", 0),
             "chunks": t.get("chunks", 0),
             "payload_bytes": t.get("payload_bytes", 0),
             "mtu": t.get("mtu"),
@@ -462,7 +469,9 @@ class BleSyncServer:
             "last_timing": last,
         }
 
-    def _finalize_timing(self, mode, goats=None, payload_bytes=None, chunks=None):
+    def _finalize_timing(
+        self, mode, goats=None, skipped_goats=None, payload_bytes=None, chunks=None
+    ):
         now = time.perf_counter()
         with self._timing_lock:
             t = dict(self._timing)
@@ -477,6 +486,9 @@ class BleSyncServer:
         apply_done = t.get("apply_done")
 
         final_goats = t.get("goats", 0) if goats is None else int(goats)
+        final_skipped = (
+            t.get("skipped_goats", 0) if skipped_goats is None else int(skipped_goats)
+        )
         final_bytes = t.get("payload_bytes", 0) if payload_bytes is None else int(payload_bytes)
         final_chunks = t.get("chunks", 0) if chunks is None else int(chunks)
         final_mtu = t.get("mtu") or self._negotiated_mtu
@@ -507,6 +519,7 @@ class BleSyncServer:
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "mode": mode,
             "goats": final_goats,
+            "skipped_goats": final_skipped,
             "payload_bytes": final_bytes,
             "chunks": final_chunks,
             "ble_setup_s": round(ble_setup_s, 3),
@@ -527,6 +540,11 @@ class BleSyncServer:
         if self.testing:
             stage_label = "Payload Build" if mode == "sync" else "DB Apply"
             mtu_text = f"{final_mtu}B" if final_mtu else "unknown"
+            goats_line = (
+                f"Goats: {final_goats} (Skipped: {final_skipped})"
+                if mode == "sync"
+                else f"Goats: {final_goats}"
+            )
             print(
                 f"\n[BLE TIMING] Trial #{summary['trial']} ({mode.upper()}) — {summary['timestamp']}\n"
                 f"  Link MTU / Chunk Size       : {mtu_text} / {final_chunk_size}B\n"
@@ -537,7 +555,7 @@ class BleSyncServer:
                 f"  ACK Wait                    : {summary['ack_wait_s']:.3f} s\n"
                 f"  Pure BLE Handoff (Auth->End): {summary['pure_ble_handoff_s']:.3f} s\n"
                 f"  Total Session (QR->End)     : {summary['total_session_s']:.3f} s "
-                f"| Goats: {final_goats}\n"
+                f"| {goats_line}\n"
             )
             if self.log_csv:
                 self._append_timing_csv(summary)
@@ -550,6 +568,7 @@ class BleSyncServer:
             "timestamp",
             "mode",
             "goats",
+            "skipped_goats",
             "payload_bytes",
             "chunks",
             "ble_setup_s",
@@ -562,6 +581,21 @@ class BleSyncServer:
             "throughput_kbps",
         ]
         try:
+            # Auto-rotate legacy CSV file if its header does not match the updated delta schema
+            if (
+                os.path.exists(self.timing_csv_path)
+                and os.path.getsize(self.timing_csv_path) > 0
+            ):
+                with open(self.timing_csv_path, "r", newline="", encoding="utf-8") as f:
+                    existing_header = next(csv.reader(f), None)
+                if existing_header != fieldnames:
+                    backup_path = f"{self.timing_csv_path}.bak"
+                    if os.path.exists(backup_path):
+                        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        backup_path = f"{self.timing_csv_path}.{ts}.bak"
+                    os.rename(self.timing_csv_path, backup_path)
+                    print(f"[BLE TIMING] Rotated legacy CSV schema to {backup_path}")
+
             write_header = (
                 not os.path.exists(self.timing_csv_path)
                 or os.path.getsize(self.timing_csv_path) == 0
@@ -602,6 +636,7 @@ class BleSyncServer:
             self._negotiated_mtu = None
             self._status_callback = status_callback
             self._complete_callback = complete_callback
+            self._pending_ack_profiles = []
             self._login_buffer.clear()
             self._login_last_kb = 0
             self._ensure_ble_active(session_id)
@@ -629,6 +664,7 @@ class BleSyncServer:
             self._active_token = None
             self._authenticated = False
             self._negotiated_mtu = None
+            self._pending_ack_profiles = []
             self._login_buffer.clear()
             self._login_last_kb = 0
             self._status_callback = None
@@ -660,6 +696,7 @@ class BleSyncServer:
             self._session_mode = None
             self._authenticated = False
             self._negotiated_mtu = None
+            self._pending_ack_profiles = []
             self._status_callback = None
             self._complete_callback = None
             self._teardown_ble_now()
@@ -837,6 +874,8 @@ class BleSyncServer:
             self._transfer_id += 1
             self._authenticated = False
             self._negotiated_mtu = None
+            # Keep sync_dirty=True on disk since ACK was never received
+            self._pending_ack_profiles = []
             self._login_buffer.clear()
             self._login_last_kb = 0
             self._reset_transfer_timing()
@@ -914,6 +953,7 @@ class BleSyncServer:
 
         # --- LOGIN MODE (Phone -> Pi) ---
         if self._session_mode == "login":
+            self._pending_ack_profiles = []
             self._login_buffer.clear()
             self._login_last_kb = 0
             print(
@@ -924,11 +964,24 @@ class BleSyncServer:
             self._notify_status("Connected — Receiving account & inventory...")
             return
 
-        # --- SYNC MODE (Pi -> Phone) ---
-        print("[BLE] Sync token verified! Preparing goat records...")
-        payload = self._build_goats_payload()
+        # --- SYNC MODE (Pi -> Phone, Dirty-Flag Delta Sync) ---
+        print("[BLE] Sync token verified! Preparing delta goat records...")
+        payload, pending_ack_profiles = self._build_goats_payload()
+        self._pending_ack_profiles = pending_ack_profiles
         goat_count = len(payload["goats"])
-        self._notify_status(f"Sending {goat_count} goat record{'s' if goat_count != 1 else ''}...")
+        skipped_count = payload.get("skippedCount", 0)
+
+        if goat_count == 0:
+            self._notify_status("No changes — Confirming up to date...")
+        elif skipped_count > 0:
+            self._notify_status(
+                f"Sending {goat_count} updated record{'s' if goat_count != 1 else ''} "
+                f"({skipped_count} skipped)..."
+            )
+        else:
+            self._notify_status(
+                f"Sending {goat_count} goat record{'s' if goat_count != 1 else ''}..."
+            )
 
         # Pure ASCII JSON guarantees chunk slicing never splits multi-byte UTF-8 characters
         json_bytes = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("ascii")
@@ -940,13 +993,15 @@ class BleSyncServer:
             if self._timing:
                 self._timing["prep_done"] = prep_ts
                 self._timing["goats"] = goat_count
+                self._timing["skipped_goats"] = skipped_count
                 self._timing["payload_bytes"] = len(json_bytes)
                 self._timing["chunks"] = len(chunks) - 1
                 self._timing["phase"] = "streaming"
 
         mtu_label = self._negotiated_mtu if self._negotiated_mtu is not None else "unknown"
         print(
-            f"[BLE] Streaming {len(json_bytes)} bytes in {len(chunks) - 1} chunks "
+            f"[BLE] Streaming delta ({goat_count} dirty, {skipped_count} skipped): "
+            f"{len(json_bytes)} bytes in {len(chunks) - 1} chunks "
             f"(MTU={mtu_label}, chunk={chunk_size}B) + __EOF__..."
         )
         self._stream_chunks(chunks, current_session, current_transfer, goat_count)
@@ -989,6 +1044,7 @@ class BleSyncServer:
                     return True
                 print("[BLE] Client is not subscribed to DATA_CHAR_UUID. Aborting transfer.")
                 self._authenticated = False
+                self._pending_ack_profiles = []
                 self._reset_transfer_timing()
                 self._notify_status("Phone disconnected — Waiting for scan...")
                 return False
@@ -1004,7 +1060,7 @@ class BleSyncServer:
                 self._data_char.send_chunk(chunks[idx])
                 state["index"] += 1
 
-                if idx < total_data_chunks:
+                if goat_count > 0 and idx < total_data_chunks:
                     pct = int(((idx + 1) * 100) / total_data_chunks)
                     bucket = (pct // 10) * 10
                     if bucket > state["last_pct"] and bucket < 100:
@@ -1031,8 +1087,9 @@ class BleSyncServer:
             return
 
         if msg == "ACK":
-            print("[BLE] ACK received! Closing sync session and shutting down BLE.")
-            self._finalize_timing("sync")
+            print("[BLE] ACK received! Marking synced records clean and shutting down BLE.")
+            self._mark_synced_profiles_clean()
+            summary = self._finalize_timing("sync")
             callback = self._complete_callback
             self._session_id += 1
             self._transfer_id += 1
@@ -1041,10 +1098,66 @@ class BleSyncServer:
             self._active_token = None
             self._authenticated = False
             self._unregister_advertisement()
-            self._notify_status("Sync Complete!")
+
+            sent_count = summary.get("goats", 0)
+            skipped_count = summary.get("skipped_goats", 0)
+            if sent_count == 0:
+                self._notify_status("Sync Complete! (Already up to date)")
+            elif skipped_count > 0:
+                self._notify_status(
+                    f"Sync Complete! ({sent_count} updated, {skipped_count} skipped)"
+                )
+            else:
+                self._notify_status("Sync Complete!")
+
             self._schedule_teardown(300, finished_session)
             if callback:
                 callback()
+
+    def _mark_synced_profiles_clean(self):
+        """Marks transferred goat profiles clean (sync_dirty=False) only after phone ACK."""
+        targets = list(self._pending_ack_profiles)
+        self._pending_ack_profiles = []
+        cleaned_count = 0
+
+        for profile_path, expected_date_saved in targets:
+            if not os.path.exists(profile_path):
+                continue
+            try:
+                with open(profile_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+
+                # Guard against clearing a newer edit saved while transfer was in flight
+                if data.get("date_saved", "") != expected_date_saved:
+                    print(
+                        f"[BLE] Keeping sync_dirty=True for {profile_path} "
+                        "(record changed during transfer)."
+                    )
+                    continue
+
+                if data.get("sync_dirty") is False:
+                    continue
+
+                data["sync_dirty"] = False
+                folder_dir = os.path.dirname(profile_path)
+                fd, tmp_path = tempfile.mkstemp(
+                    prefix=".profile_tmp_", suffix=".json", dir=folder_dir
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(data, f, indent=4)
+                    os.replace(tmp_path, profile_path)
+                except Exception:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                    raise
+
+                cleaned_count += 1
+            except Exception as e:
+                print(f"[BLE] Failed to clear sync_dirty for {profile_path}: {e}")
+
+        if targets:
+            print(f"[BLE] Marked {cleaned_count}/{len(targets)} synced profile(s) clean.")
 
     # --- INBOUND LOGIN HANDLER (Phone -> Pi) ---
     def _handle_login_write(self, chunk_bytes):
@@ -1129,7 +1242,7 @@ class BleSyncServer:
                 self._data_char.send_chunk(b"LOGIN_OK")
 
             timing_summary = self._finalize_timing(
-                "login", goats=synced_count, payload_bytes=len(raw_payload)
+                "login", goats=synced_count, skipped_goats=0, payload_bytes=len(raw_payload)
             )
 
             callback = self._complete_callback
@@ -1243,6 +1356,7 @@ class BleSyncServer:
                     "health": raw_goat.get("health", "N/A"),
                     "date_saved": raw_goat.get("dateSaved", raw_goat.get("date_saved", "")),
                     "account_id": new_key,
+                    "sync_dirty": False,
                 }
 
                 with open(os.path.join(candidate, "profile.json"), "w", encoding="utf-8") as f:
@@ -1310,11 +1424,23 @@ class BleSyncServer:
             print(f"[BLE] Could not decode incoming image for {dest_path}: {e}")
             return False
 
-    # --- DATABASE PAYLOAD BUILDER (Pi -> Phone) ---
+    # --- DATABASE DELTA PAYLOAD BUILDER (Pi -> Phone) ---
     def _build_goats_payload(self):
         goats = []
+        pending_ack_profiles = []
+        skipped_count = 0
+        total_local_count = 0
+
         if not os.path.exists(self.db_path):
-            return {"goats": goats}
+            return (
+                {
+                    "syncMode": "delta",
+                    "goats": goats,
+                    "skippedCount": skipped_count,
+                    "totalLocalCount": total_local_count,
+                },
+                pending_ack_profiles,
+            )
 
         for folder in sorted(os.listdir(self.db_path), reverse=True):
             if folder.startswith("."):
@@ -1330,7 +1456,15 @@ class BleSyncServer:
                 with open(profile_path, "r", encoding="utf-8") as f:
                     raw = json.load(f)
 
+                total_local_count += 1
+
+                # Skip untouched records; missing sync_dirty defaults to dirty for legacy folders
+                if raw.get("sync_dirty") is False:
+                    skipped_count += 1
+                    continue
+
                 rfid = raw.get("id", "Unknown")
+                date_saved = raw.get("date_saved", "")
                 entry = {
                     "id": rfid,
                     "name": raw.get("name", "Unnamed"),
@@ -1339,7 +1473,7 @@ class BleSyncServer:
                     "sex": raw.get("gender", raw.get("sex", "Unknown")),
                     "age": raw.get("age", "N/A"),
                     "health": raw.get("health", "N/A"),
-                    "dateSaved": raw.get("date_saved", ""),
+                    "dateSaved": date_saved,
                 }
 
                 if INCLUDE_THUMBNAILS:
@@ -1353,10 +1487,19 @@ class BleSyncServer:
                             )
 
                 goats.append(entry)
+                pending_ack_profiles.append((profile_path, date_saved))
             except Exception as e:
                 print(f"[BLE] Skipping unreadable profile {profile_path}: {e}")
 
-        return {"goats": goats}
+        return (
+            {
+                "syncMode": "delta",
+                "goats": goats,
+                "skippedCount": skipped_count,
+                "totalLocalCount": total_local_count,
+            },
+            pending_ack_profiles,
+        )
 
     def _encode_all_angles(self, folder_path, rfid):
         """Encodes Face, LeftSide, RightSide, and Rear photos into Base64 strings."""
