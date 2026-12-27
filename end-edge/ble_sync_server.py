@@ -498,6 +498,7 @@ class BleSyncServer:
         qr_to_auth_s = max(0.0, auth_start - adv_ready)
         ble_transfer_s = max(0.0, transfer_end - transfer_start)
         pure_ble_handoff_s = max(0.0, now - auth_start)
+        total_system_s = ble_setup_s + pure_ble_handoff_s
         total_session_s = max(0.0, now - session_start)
 
         if mode == "sync":
@@ -523,12 +524,13 @@ class BleSyncServer:
             "payload_bytes": final_bytes,
             "chunks": final_chunks,
             "ble_setup_s": round(ble_setup_s, 3),
-            "qr_to_auth_s": round(qr_to_auth_s, 3),
+            "qr_to_auth_s": round(qr_to_auth_s, 3),           # Kept in memory only (UI compatibility)
             "prep_or_apply_s": round(prep_or_apply_s, 3),
             "ble_transfer_s": round(ble_transfer_s, 3),
             "ack_wait_s": round(ack_wait_s, 3),
             "pure_ble_handoff_s": round(pure_ble_handoff_s, 3),
-            "total_session_s": round(total_session_s, 3),
+            "total_system_s": round(total_system_s, 3),
+            "total_session_s": round(total_session_s, 3),     # Kept in memory only (UI compatibility)
             "throughput_kbps": round(throughput_kbps, 2),
             "mtu": final_mtu,
             "chunk_size": final_chunk_size,
@@ -548,13 +550,13 @@ class BleSyncServer:
             print(
                 f"\n[BLE TIMING] Trial #{summary['trial']} ({mode.upper()}) — {summary['timestamp']}\n"
                 f"  Link MTU / Chunk Size       : {mtu_text} / {final_chunk_size}B\n"
-                f"  QR Ready -> Auth (Scan+Conn): {summary['qr_to_auth_s']:.3f} s\n"
+                f"  BLE Setup (GATT+Adv)        : {summary['ble_setup_s']:.3f} s\n"
                 f"  {stage_label:<28}: {summary['prep_or_apply_s']:.3f} s\n"
                 f"  BLE Transfer ({final_chunks} chunks, {final_bytes/1024:.1f} KB): "
                 f"{summary['ble_transfer_s']:.3f} s ({summary['throughput_kbps']:.2f} KB/s)\n"
                 f"  ACK Wait                    : {summary['ack_wait_s']:.3f} s\n"
                 f"  Pure BLE Handoff (Auth->End): {summary['pure_ble_handoff_s']:.3f} s\n"
-                f"  Total Session (QR->End)     : {summary['total_session_s']:.3f} s "
+                f"  Total System Time (no wait) : {summary['total_system_s']:.3f} s "
                 f"| {goats_line}\n"
             )
             if self.log_csv:
@@ -572,16 +574,15 @@ class BleSyncServer:
             "payload_bytes",
             "chunks",
             "ble_setup_s",
-            "qr_to_auth_s",
             "prep_or_apply_s",
             "ble_transfer_s",
             "ack_wait_s",
             "pure_ble_handoff_s",
-            "total_session_s",
+            "total_system_s",
             "throughput_kbps",
         ]
         try:
-            # Auto-rotate legacy CSV file if its header does not match the updated delta schema
+            # Auto-rotate older CSV file if its header does not match this schema
             if (
                 os.path.exists(self.timing_csv_path)
                 and os.path.getsize(self.timing_csv_path) > 0
