@@ -1344,12 +1344,14 @@ let resyncRequested = false;
 /**
  * Ingests BLE payload records from the Raspberry Pi 5 kiosk, normalizes them
  * to the canonical LivestockProfile + Marketplace_Listings mirror, queues them
- * offline-first in AsyncStorage, and triggers cloud sync when online.
+ * offline-first in AsyncStorage, returns immediately so the UI reflects the
+ * scan without waiting on Firestore, and runs cloud sync in the background.
  */
 export async function ingestBlePayloadToInventory(
   payload: Record<string, unknown>,
   deviceId: string,
-  farmerId: string
+  farmerId: string,
+  onBackgroundSyncDone?: (result: SyncRunResult) => void
 ): Promise<SyncRunResult> {
   const isDeltaEnvelope = payload.syncMode === 'delta';
   const incomingRaw: EdgeBleGoatRecord[] = Array.isArray(payload.goats)
@@ -1437,7 +1439,21 @@ export async function ingestBlePayloadToInventory(
     await saveSyncQueue(farmerId, queue);
   });
 
-  return syncPendingRecords(farmerId);
+  const [goats, pendingCount, lastSyncedAt] = await Promise.all([
+    loadLocalGoats(farmerId),
+    getPendingSyncCount(farmerId),
+    getLastSuccessfulSync(farmerId),
+  ]);
+
+  void syncPendingRecords(farmerId)
+    .then((synced) => {
+      onBackgroundSyncDone?.(synced);
+    })
+    .catch((err) => {
+      console.warn('[SyncQueue] Background BLE sync failed:', err);
+    });
+
+  return { goats, pendingCount, lastSyncedAt, needsReauth: false };
 }
 
 /**
@@ -1841,7 +1857,7 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
     };
   }
 
-  // 1. Refresh Firebase Auth ID token before reading/writing Firestore
+  // 1. Ensure Firebase Auth ID token is available before reading/writing Firestore
   const currentUser = auth.currentUser;
   if (!currentUser || currentUser.uid !== farmerId) {
     return {
@@ -1858,9 +1874,9 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
 
   try {
     await withTimeout(
-      currentUser.getIdToken(true),
+      currentUser.getIdToken(),
       FIRESTORE_TIMEOUT_MS,
-      'Auth token refresh'
+      'Auth token check'
     );
   } catch (err) {
     const revoked = isAuthRevokedError(err);
@@ -2061,7 +2077,7 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
         rfid: firestoreProfile.RFID_TagID,
         payoutConfigured,
       });
-      
+
       await withTimeout(
         setDoc(profileRef, writePayload, { merge: true }),
         FIRESTORE_TIMEOUT_MS,
