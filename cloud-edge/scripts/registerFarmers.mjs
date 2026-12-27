@@ -8,6 +8,7 @@ import { getFirestore } from "firebase-admin/firestore";
 // You can also add an optional `pin: "654321"` field to any individual farmer below.
 const DEFAULT_PIN = "123456";
 const DRY_RUN = process.argv.includes("--dry-run");
+const SEED_PAYOUT = !process.argv.includes("--no-payout");
 
 // 1. Load .env.local (or .env) without requiring extra dependencies
 function loadEnvFile(filename) {
@@ -103,7 +104,7 @@ function buildFarmLocation(f) {
     .join(", ");
 }
 
-// 4. Farmers to register (#1 Mateo Alvarez intentionally skipped)
+// 4. 20 farmers to register (includes John Bernal on 09955565437)
 const FARMERS_TO_REGISTER = [
   {
     fullName: "Elena Marasigan",
@@ -158,6 +159,15 @@ const FARMERS_TO_REGISTER = [
     city: "Iligan City",
     barangay: "Dulag",
     specificAddress: "Purok 2, Soriano Coconut & Cacao Farm",
+  },
+  {
+    fullName: "John Bernal",
+    phone: "09955565437",
+    region: "Region X (Northern Mindanao)",
+    province: "Lanao del Norte",
+    city: "Iligan City",
+    barangay: "Suarez",
+    specificAddress: "Purok 3, Bernal Livestock Farm",
   },
   {
     fullName: "Marisol Pascual",
@@ -267,6 +277,15 @@ const FARMERS_TO_REGISTER = [
     barangay: "Rogongon",
     specificAddress: "Purok 6, Sitio Kalabugao, Pangilinan Farm",
   },
+  {
+    fullName: "Carmela Santos",
+    phone: "09955565450",
+    region: "Region X (Northern Mindanao)",
+    province: "Lanao del Norte",
+    city: "Iligan City",
+    barangay: "Kiwalan",
+    specificAddress: "Purok 2, Santos Goat & Pasture Farm",
+  },
 ];
 
 // 5. Execute batch registration
@@ -284,6 +303,7 @@ async function main() {
         ContactNumber: formatPhoneE164(f.phone),
         PIN: f.pin || DEFAULT_PIN,
         FarmLocation: buildFarmLocation(f),
+        PayoutConfigured: SEED_PAYOUT,
       });
     }
     console.log(`\nTotal accounts ready: ${FARMERS_TO_REGISTER.length}`);
@@ -301,6 +321,7 @@ async function main() {
     const contactNumber = formatPhoneE164(farmer.phone);
     const pin = farmer.pin || DEFAULT_PIN;
     const farmLocation = buildFarmLocation(farmer);
+    const nowIso = new Date().toISOString();
 
     if (!/^\d{6}$/.test(pin)) {
       console.error(`✖ Skipping ${farmer.fullName}: invalid 6-digit PIN.`);
@@ -333,15 +354,34 @@ async function main() {
         FullName: farmer.fullName.trim(),
         ContactNumber: contactNumber,
         FarmLocation: farmLocation,
-        CreatedAt: new Date().toISOString(),
+        PayoutConfigured: SEED_PAYOUT,
+        CreatedAt: nowIso,
       };
 
       await adminDb.collection("Farmers").doc(uid).set(farmerDoc, { merge: true });
+
+      if (SEED_PAYOUT) {
+        const payoutDoc = {
+          FarmerID: uid,
+          Method: "GCash",
+          AccountName: farmer.fullName.trim(),
+          AccountNumber: contactNumber,
+          UpdatedAt: nowIso,
+        };
+
+        await adminDb
+          .collection("Farmers")
+          .doc(uid)
+          .collection("private")
+          .doc("payout")
+          .set(payoutDoc, { merge: true });
+      }
 
       results.push({
         Name: farmer.fullName,
         Phone: contactNumber,
         PIN: pin,
+        Payout: SEED_PAYOUT ? "GCash" : "None",
         UID: uid,
         Status: status,
       });
@@ -353,6 +393,7 @@ async function main() {
         Name: farmer.fullName,
         Phone: contactNumber,
         PIN: pin,
+        Payout: SEED_PAYOUT ? "GCash" : "None",
         UID: "-",
         Status: `FAILED: ${err.message}`,
       });
