@@ -24,10 +24,17 @@ import {
   sendLoginPayloadToEdgeDevice,
 } from './src/services/bleService';
 import { QrScannerModal } from './src/components/QrScannerModal';
+import { GoatDetailModal } from './src/components/GoatDetailModal';
+import { GcashPayoutModal } from './src/components/GcashPayoutModal';
+import { FarmerOrdersView } from './src/components/FarmerOrdersView';
 import {
-  GoatDetailModal,
-  resolveGoatImageUri,
-} from './src/components/GoatDetailModal';
+  fetchGcashPayoutSettings,
+  loadCachedGcashPayout,
+} from './src/services/farmerPayout';
+import {
+  loadCachedFarmerTransactions,
+  subscribeFarmerTransactions,
+} from './src/services/farmerOrders';
 import {
   getLastSuccessfulSync,
   getPendingSyncCount,
@@ -35,15 +42,19 @@ import {
   ingestBlePayloadToInventory,
   loadLocalGoats,
   syncPendingRecords,
+  toImageUriOrDataUri,
   updateGoatMarketplaceListing,
   upsertGoatFromApp,
 } from './src/services/goatInventory';
 import {
   CAMERA_ANGLE_ORDER,
+  FarmerPayoutSettings,
   GoatProfile,
   GoatRecordUpsertInput,
   MarketplaceListingUpdateInput,
   MarketplaceStatus,
+  Transaction,
+  TransactionStatus,
 } from './src/types/goat';
 
 // Shared High-Contrast Agri-Tech Palette (matches End-Edge kiosk screens)
@@ -65,6 +76,11 @@ const COLORS = {
   brandTealHover: '#0F766E',
   brandTealSoft: '#F0FDFA',
   brandTealBorder: '#99F6E4',
+
+  gcashBlue: '#007DFE',
+  gcashBlueSoft: '#EFF6FF',
+  gcashBlueBorder: '#BFDBFE',
+  gcashBlueText: '#1D4ED8',
 
   weightBg: '#ECFDF5',
   weightBorder: '#A7F3D0',
@@ -94,6 +110,31 @@ const MONO_FONT = Platform.select({
 
 const TOP_PADDING =
   Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) + 12 : 48;
+
+const ACTIVE_ORDER_STATUSES = new Set<TransactionStatus>([
+  'requested',
+  'awaiting_payment',
+  'paid',
+]);
+
+type AppSection = 'inventory' | 'orders';
+
+function resolveGoatImageUri(goat: GoatProfile): string | null {
+  if (goat.localImages?.Face) {
+    return toImageUriOrDataUri(goat.localImages.Face);
+  }
+  for (const angle of CAMERA_ANGLE_ORDER) {
+    const uri = goat.localImages?.[angle];
+    if (uri) return toImageUriOrDataUri(uri);
+  }
+  if (goat.ImageFile) {
+    return toImageUriOrDataUri(goat.ImageFile);
+  }
+  if (Array.isArray(goat.GalleryImages) && goat.GalleryImages.length > 0) {
+    return toImageUriOrDataUri(goat.GalleryImages[0]);
+  }
+  return null;
+}
 
 function formatSyncTimestamp(iso: string | null): string {
   if (!iso) return 'Never';
@@ -275,12 +316,29 @@ function InventoryScreen() {
 
   const farmerId = session?.farmerId ?? session?.uid ?? '';
 
+  const [activeSection, setActiveSection] = useState<AppSection>('inventory');
+  const [ordersFilterListingId, setOrdersFilterListingId] = useState<
+    string | null
+  >(null);
+
   const [goats, setGoats] = useState<GoatProfile[]>([]);
+  const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [payoutSettings, setPayoutSettings] =
+    useState<FarmerPayoutSettings | null>(null);
+  const [payoutLoaded, setPayoutLoaded] = useState(false);
+
   const [selectedRfid, setSelectedRfid] = useState<string | null>(null);
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [payoutModalOpen, setPayoutModalOpen] = useState(false);
+  const [payoutModalReason, setPayoutModalReason] = useState<string | null>(
+    null
+  );
+
   const [busyStatus, setBusyStatus] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [conflictBanner, setConflictBanner] = useState<string | null>(null);
+  const [successBanner, setSuccessBanner] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   const [isOnline, setIsOnline] = useState(false);
@@ -299,6 +357,22 @@ function InventoryScreen() {
     [goats]
   );
 
+  const activeOrderCount = useMemo(
+    () =>
+      transactions.filter((tx) => ACTIVE_ORDER_STATUSES.has(tx.Status)).length,
+    [transactions]
+  );
+
+  const openRequestsByListing = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const tx of transactions) {
+      if (ACTIVE_ORDER_STATUSES.has(tx.Status)) {
+        counts[tx.ListingID] = (counts[tx.ListingID] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [transactions]);
+
   // Close stale detail selection if a goat is removed after cloud reconciliation
   useEffect(() => {
     if (selectedRfid && !goats.some((g) => g.RFID_TagID === selectedRfid)) {
@@ -306,17 +380,28 @@ function InventoryScreen() {
     }
   }, [goats, selectedRfid]);
 
+  // Auto-dismiss transient success banner
+  useEffect(() => {
+    if (!successBanner) return;
+    const timer = setTimeout(() => setSuccessBanner(null), 4000);
+    return () => clearTimeout(timer);
+  }, [successBanner]);
+
   // Durable logout guard backed directly by AsyncStorage sync queue
   useEffect(() => {
     if (!farmerId) return;
     return registerUnsyncedCountProvider(() => getPendingSyncCount(farmerId));
   }, [farmerId, registerUnsyncedCountProvider]);
 
-  const runCloudSync = useCallback(async () => {
+  const refreshPayoutSettings = useCallback(async () => {
     if (!farmerId) return;
-    setIsSyncingCloud(true);
-    try {
-      const result = await syncPendingRecords(farmerId);
+    const fetched = await fetchGcashPayoutSettings(farmerId);
+    setPayoutSettings(fetched);
+    setPayoutLoaded(true);
+  }, [farmerId]);
+
+  const applySyncResult = useCallback(
+    (result: Awaited<ReturnType<typeof syncPendingRecords>>) => {
       setGoats(result.goats);
       setPendingCount(result.pendingCount);
       setLastSyncedAt(result.lastSyncedAt);
@@ -326,29 +411,36 @@ function InventoryScreen() {
       } else {
         setErrorBanner(null);
       }
+      if (result.conflicts && result.conflicts.length > 0) {
+        setConflictBanner(result.conflicts.join(' '));
+      }
+    },
+    []
+  );
+
+  const runCloudSync = useCallback(async () => {
+    if (!farmerId) return;
+    setIsSyncingCloud(true);
+    try {
+      const result = await syncPendingRecords(farmerId);
+      applySyncResult(result);
     } finally {
       setIsSyncingCloud(false);
     }
-  }, [farmerId]);
+  }, [farmerId, applySyncResult]);
 
   const handleSaveGoatRecord = useCallback(
-    async (input: GoatRecordUpsertInput, options: { isCreate: boolean }) => {
+    async (input: GoatRecordUpsertInput, isCreate: boolean) => {
       if (!farmerId) return;
       setErrorBanner(null);
-      const result = await upsertGoatFromApp(farmerId, input, options);
-      setGoats(result.goats);
-      setPendingCount(result.pendingCount);
-      setLastSyncedAt(result.lastSyncedAt);
-      setNeedsReauth(result.needsReauth);
-      if (result.error) {
-        setErrorBanner(result.error);
-      }
-      if (options.isCreate) {
+      const result = await upsertGoatFromApp(farmerId, input, { isCreate });
+      applySyncResult(result);
+      if (isCreate) {
         setCreateModalOpen(false);
         setSelectedRfid(null);
       }
     },
-    [farmerId]
+    [farmerId, applySyncResult]
   );
 
   const handleSaveMarketplaceListing = useCallback(
@@ -360,18 +452,12 @@ function InventoryScreen() {
         rfidTagId,
         update
       );
-      setGoats(result.goats);
-      setPendingCount(result.pendingCount);
-      setLastSyncedAt(result.lastSyncedAt);
-      setNeedsReauth(result.needsReauth);
-      if (result.error) {
-        setErrorBanner(result.error);
-      }
+      applySyncResult(result);
     },
-    [farmerId]
+    [farmerId, applySyncResult]
   );
 
-  // 1. Hydrate local farmer inventory as unverified on startup/reload until confirmed against DB
+  // 1. Hydrate local farmer inventory, cached payout, and cached transactions on startup
   useEffect(() => {
     if (!farmerId) return;
     let active = true;
@@ -380,11 +466,16 @@ function InventoryScreen() {
       loadLocalGoats(farmerId, { markUnverified: true }),
       getPendingSyncCount(farmerId),
       getLastSuccessfulSync(farmerId),
-    ]).then(([local, pending, lastSync]) => {
+      loadCachedGcashPayout(farmerId),
+      loadCachedFarmerTransactions(farmerId),
+    ]).then(([local, pending, lastSync, cachedPayout, cachedTxs]) => {
       if (!active) return;
       setGoats(local);
       setPendingCount(pending);
       setLastSyncedAt(lastSync);
+      setPayoutSettings(cachedPayout);
+      setTransactions(cachedTxs);
+      setPayoutLoaded(true);
     });
 
     return () => {
@@ -392,7 +483,23 @@ function InventoryScreen() {
     };
   }, [farmerId]);
 
-  // 2. Monitor real internet reachability (ignores offline local-only Wi-Fi)
+  // 2. Real-time Firestore listener for buyer requests (Transactions)
+  useEffect(() => {
+    if (!farmerId) return;
+    const unsubscribe = subscribeFarmerTransactions(
+      farmerId,
+      (items: Transaction[]) => {
+        setTransactions(items);
+      },
+      (errMessage: string) => {
+        console.warn('[Orders] Snapshot listener warning:', errMessage);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [farmerId]);
+
+  // 3. Monitor real internet reachability (ignores offline local-only Wi-Fi)
   useEffect(() => {
     if (!farmerId) return;
 
@@ -401,6 +508,7 @@ function InventoryScreen() {
       setIsOnline(online);
       if (online) {
         runCloudSync();
+        refreshPayoutSettings();
       }
     });
 
@@ -409,14 +517,15 @@ function InventoryScreen() {
       setIsOnline(online);
       if (online) {
         runCloudSync();
+        refreshPayoutSettings();
         refreshProfile();
       }
     });
 
     return () => unsubscribe();
-  }, [farmerId, runCloudSync, refreshProfile]);
+  }, [farmerId, runCloudSync, refreshPayoutSettings, refreshProfile]);
 
-  // 3. Re-verify against Firestore automatically when returning to the app
+  // 4. Re-verify against Firestore automatically when returning to the app
   useEffect(() => {
     if (!farmerId) return;
 
@@ -427,17 +536,22 @@ function InventoryScreen() {
         setIsOnline(online);
         if (online) {
           runCloudSync();
+          refreshPayoutSettings();
         }
       });
     });
 
     return () => subscription.remove();
-  }, [farmerId, runCloudSync]);
+  }, [farmerId, runCloudSync, refreshPayoutSettings]);
 
   const handlePullRefresh = async () => {
     setRefreshing(true);
     try {
-      await Promise.all([runCloudSync(), refreshProfile()]);
+      await Promise.all([
+        runCloudSync(),
+        refreshPayoutSettings(),
+        refreshProfile(),
+      ]);
     } finally {
       setRefreshing(false);
     }
@@ -451,8 +565,48 @@ function InventoryScreen() {
       return;
     }
     setErrorBanner(null);
-    await runCloudSync();
+    await Promise.all([runCloudSync(), refreshPayoutSettings()]);
   };
+
+  const handleOpenPayoutModal = useCallback((reason?: string) => {
+    setPayoutModalReason(reason ?? null);
+    setPayoutModalOpen(true);
+  }, []);
+
+  const handleClosePayoutModal = useCallback(() => {
+    setPayoutModalOpen(false);
+    setPayoutModalReason(null);
+  }, []);
+
+  const handlePayoutSaved = useCallback(
+    (saved: FarmerPayoutSettings) => {
+      setPayoutSettings(saved);
+      setPayoutLoaded(true);
+      setPayoutModalOpen(false);
+      setPayoutModalReason(null);
+      setSuccessBanner('GCash payout receiver saved.');
+      refreshProfile();
+      if (isOnline) {
+        runCloudSync();
+      }
+    },
+    [isOnline, refreshProfile, runCloudSync]
+  );
+
+  const handleViewOrdersForListing = useCallback((listingId: string) => {
+    setOrdersFilterListingId(listingId);
+    setActiveSection('orders');
+  }, []);
+
+  const handleOrderActionSuccess = useCallback(
+    (message: string) => {
+      setSuccessBanner(message);
+      if (isOnline) {
+        runCloudSync();
+      }
+    },
+    [isOnline, runCloudSync]
+  );
 
   const handleSignOutPress = () => {
     Alert.alert(
@@ -510,6 +664,7 @@ function InventoryScreen() {
     if (!farmerId) return;
     setScannerOpen(false);
     setErrorBanner(null);
+    setSuccessBanner(null);
 
     // --- PHONE -> PI LOGIN MODE ---
     if (qr.type === 'login') {
@@ -548,23 +703,59 @@ function InventoryScreen() {
       return;
     }
 
-    // --- PI -> PHONE SYNC MODE ---
+    // --- PI -> PHONE SYNC MODE (Delta-Aware) ---
     setBusyStatus(`Connecting to ${qr.deviceId}...`);
 
     try {
       const payload = await fetchPayloadFromEdgeDevice(qr, setBusyStatus);
-      setBusyStatus('Saving & Queueing Goat Records...');
+      const isDelta = payload.syncMode === 'delta';
+      const incomingCount = Array.isArray(payload.goats)
+        ? payload.goats.length
+        : Array.isArray(payload.inventory)
+        ? payload.inventory.length
+        : isDelta
+        ? 0
+        : 1;
+      const skippedCount =
+        typeof payload.skippedCount === 'number' && payload.skippedCount > 0
+          ? payload.skippedCount
+          : 0;
+
+      setBusyStatus(
+        incomingCount === 0
+          ? 'Kiosk is up to date — Verifying cloud status...'
+          : `Saving ${incomingCount} updated ${
+              incomingCount === 1 ? 'goat' : 'goats'
+            }...`
+      );
+
       const result = await ingestBlePayloadToInventory(
         payload,
         qr.deviceId,
         farmerId
       );
-      setGoats(result.goats);
-      setPendingCount(result.pendingCount);
-      setLastSyncedAt(result.lastSyncedAt);
-      setNeedsReauth(result.needsReauth);
-      if (result.error) {
-        setErrorBanner(result.error);
+      applySyncResult(result);
+
+      if (incomingCount === 0) {
+        setSuccessBanner(
+          skippedCount > 0
+            ? `Kiosk is already up to date (${skippedCount} unchanged ${
+                skippedCount === 1 ? 'goat' : 'goats'
+              } skipped).`
+            : 'Kiosk is already up to date (no new goat records).'
+        );
+      } else if (skippedCount > 0) {
+        setSuccessBanner(
+          `Synced ${incomingCount} updated ${
+            incomingCount === 1 ? 'goat' : 'goats'
+          } (${skippedCount} unchanged skipped).`
+        );
+      } else {
+        setSuccessBanner(
+          `Synced ${incomingCount} ${
+            incomingCount === 1 ? 'goat' : 'goats'
+          } from ${qr.deviceId}.`
+        );
       }
     } catch (err) {
       const message =
@@ -598,8 +789,20 @@ function InventoryScreen() {
 
     const listingStatus: MarketplaceStatus =
       item.marketplaceStatus ?? 'Available';
+    const effectivePrice =
+      listingStatus !== 'Available' &&
+      typeof item.lockedPrice === 'number' &&
+      item.lockedPrice > 0
+        ? item.lockedPrice
+        : item.price;
     const hasPrice =
-      typeof item.price === 'number' && Number.isFinite(item.price) && item.price > 0;
+      typeof effectivePrice === 'number' &&
+      Number.isFinite(effectivePrice) &&
+      effectivePrice > 0;
+
+    const requestCount = item.listingId
+      ? openRequestsByListing[item.listingId] ?? 0
+      : 0;
 
     const marketBoxStyle =
       listingStatus === 'Available'
@@ -642,6 +845,13 @@ function InventoryScreen() {
           ) : (
             <Text style={styles.noImageText}>No Photo Available</Text>
           )}
+          {requestCount > 0 ? (
+            <View style={styles.cardRequestPill}>
+              <Text style={styles.cardRequestPillText}>
+                {requestCount} {requestCount === 1 ? 'req' : 'reqs'}
+              </Text>
+            </View>
+          ) : null}
           <View
             style={[
               styles.cardSyncPill,
@@ -695,7 +905,7 @@ function InventoryScreen() {
             ]}
             numberOfLines={1}
           >
-            {formatCardPrice(item.price)}
+            {formatCardPrice(effectivePrice)}
           </Text>
         </View>
       </TouchableOpacity>
@@ -724,12 +934,90 @@ function InventoryScreen() {
           </View>
         </View>
 
+        <View style={styles.headerActions}>
+          <TouchableOpacity
+            style={[
+              styles.gcashHeaderBtn,
+              !payoutSettings && styles.gcashHeaderBtnMissing,
+            ]}
+            onPress={() => handleOpenPayoutModal()}
+            activeOpacity={0.75}
+          >
+            <Text
+              style={[
+                styles.gcashHeaderBtnText,
+                !payoutSettings && styles.gcashHeaderBtnTextMissing,
+              ]}
+            >
+              {payoutSettings ? 'GCash ✓' : 'Set GCash'}
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.signOutButton}
+            onPress={handleSignOutPress}
+            activeOpacity={0.75}
+          >
+            <Text style={styles.signOutText}>Logout</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      {/* Primary Section Switcher: Inventory vs Buyer Requests */}
+      <View style={styles.sectionSwitchBar}>
         <TouchableOpacity
-          style={styles.signOutButton}
-          onPress={handleSignOutPress}
-          activeOpacity={0.75}
+          style={[
+            styles.sectionTab,
+            activeSection === 'inventory' && styles.sectionTabActive,
+          ]}
+          onPress={() => setActiveSection('inventory')}
+          activeOpacity={0.8}
         >
-          <Text style={styles.signOutText}>Logout</Text>
+          <Text
+            style={[
+              styles.sectionTabText,
+              activeSection === 'inventory' && styles.sectionTabTextActive,
+            ]}
+          >
+            Inventory ({goats.length})
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[
+            styles.sectionTab,
+            activeSection === 'orders' && styles.sectionTabActive,
+          ]}
+          onPress={() => setActiveSection('orders')}
+          activeOpacity={0.8}
+        >
+          <View style={styles.sectionTabInner}>
+            <Text
+              style={[
+                styles.sectionTabText,
+                activeSection === 'orders' && styles.sectionTabTextActive,
+              ]}
+            >
+              Buyer Requests
+            </Text>
+            {activeOrderCount > 0 ? (
+              <View
+                style={[
+                  styles.sectionCountBadge,
+                  activeSection === 'orders' && styles.sectionCountBadgeActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.sectionCountText,
+                    activeSection === 'orders' && styles.sectionCountTextActive,
+                  ]}
+                >
+                  {activeOrderCount}
+                </Text>
+              </View>
+            ) : null}
+          </View>
         </TouchableOpacity>
       </View>
 
@@ -809,11 +1097,55 @@ function InventoryScreen() {
         </View>
       )}
 
+      {/* Mandatory GCash Setup Prompt on Inventory View */}
+      {activeSection === 'inventory' && payoutLoaded && !payoutSettings ? (
+        <View style={styles.payoutPromptBanner}>
+          <Text style={styles.payoutPromptText}>
+            Set up your GCash payout receiver before publishing new goats or
+            approving buyer orders.
+          </Text>
+          <TouchableOpacity
+            style={styles.payoutPromptBtn}
+            onPress={() =>
+              handleOpenPayoutModal(
+                'Configure your GCash payout receiver to publish listings and accept online buyer payments.'
+              )
+            }
+          >
+            <Text style={styles.payoutPromptBtnText}>Set Up</Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
       {/* Active BLE Transfer Banner */}
       {busyStatus && (
         <View style={styles.statusBanner}>
           <ActivityIndicator size="small" color={COLORS.brandTeal} />
           <Text style={styles.statusBannerText}>{busyStatus}</Text>
+        </View>
+      )}
+
+      {/* Transient Success Banner */}
+      {successBanner && (
+        <View style={styles.successBanner}>
+          <Text style={styles.successBannerText}>{successBanner}</Text>
+          <TouchableOpacity onPress={() => setSuccessBanner(null)}>
+            <Text style={styles.successDismissText}>OK</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* Sync Conflict Banner (e.g., offline price edit on a Pending/Sold listing) */}
+      {conflictBanner && (
+        <View style={styles.reauthBanner}>
+          <Text style={styles.reauthText}>{conflictBanner}</Text>
+          <TouchableOpacity
+            style={styles.reauthButton}
+            onPress={() => setConflictBanner(null)}
+            activeOpacity={0.8}
+          >
+            <Text style={styles.reauthButtonText}>Got It</Text>
+          </TouchableOpacity>
         </View>
       )}
 
@@ -831,78 +1163,112 @@ function InventoryScreen() {
         </View>
       )}
 
-      {/* 2-Column Goat Inventory Grid */}
-      <FlatList
-        data={goats}
-        keyExtractor={(item) => item.RFID_TagID}
-        numColumns={2}
-        renderItem={renderGoatCard}
-        columnWrapperStyle={styles.gridRow}
-        contentContainerStyle={styles.gridContent}
-        showsVerticalScrollIndicator={false}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={handlePullRefresh}
-            colors={[COLORS.brandTeal]}
-            tintColor={COLORS.brandTeal}
-          />
-        }
-        ListEmptyComponent={
-          <View style={styles.emptyState}>
-            <View style={styles.emptyCard}>
-              <View style={styles.emptyBadge}>
-                <Text style={styles.emptyBadgeText}>BLE</Text>
+      {/* Main Content: Inventory Grid OR Buyer Requests Inbox */}
+      {activeSection === 'inventory' ? (
+        <>
+          <FlatList
+            data={goats}
+            keyExtractor={(item) => item.RFID_TagID}
+            numColumns={2}
+            renderItem={renderGoatCard}
+            columnWrapperStyle={styles.gridRow}
+            contentContainerStyle={styles.gridContent}
+            showsVerticalScrollIndicator={false}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={handlePullRefresh}
+                colors={[COLORS.brandTeal]}
+                tintColor={COLORS.brandTeal}
+              />
+            }
+            ListEmptyComponent={
+              <View style={styles.emptyState}>
+                <View style={styles.emptyCard}>
+                  <View style={styles.emptyBadge}>
+                    <Text style={styles.emptyBadgeText}>BLE</Text>
+                  </View>
+                  <Text style={styles.emptyOverline}>LOCAL INVENTORY</Text>
+                  <Text style={styles.emptyTitle}>No Goats Listed Yet</Text>
+                  <Text style={styles.emptyBody}>
+                    Tap "+ Add Goat" to register a goat manually, or scan the
+                    Raspberry Pi 5 kiosk QR code below to import profiles via
+                    Bluetooth.
+                  </Text>
+                </View>
               </View>
-              <Text style={styles.emptyOverline}>LOCAL INVENTORY</Text>
-              <Text style={styles.emptyTitle}>No Goats Listed Yet</Text>
-              <Text style={styles.emptyBody}>
-                Tap "+ Add Goat" to register a goat manually, or scan the
-                Raspberry Pi 5 kiosk QR code below to import profiles via
-                Bluetooth.
+            }
+          />
+
+          {/* Bottom Action Bar: Manual Add + BLE Kiosk Sync */}
+          <View style={styles.bottomBar}>
+            <TouchableOpacity
+              style={[
+                styles.addGoatButton,
+                Boolean(busyStatus) && styles.scanButtonDisabled,
+              ]}
+              disabled={Boolean(busyStatus)}
+              onPress={handleOpenCreateModal}
+              activeOpacity={0.8}
+            >
+              <Text style={styles.addGoatButtonText}>+ Add Goat</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[
+                styles.scanButton,
+                Boolean(busyStatus) && styles.scanButtonDisabled,
+              ]}
+              disabled={Boolean(busyStatus)}
+              onPress={() => setScannerOpen(true)}
+              activeOpacity={0.8}
+            >
+              <Text style={styles.scanButtonText} numberOfLines={1}>
+                Scan Kiosk QR
               </Text>
-            </View>
+            </TouchableOpacity>
           </View>
-        }
-      />
-
-      {/* Bottom Action Bar: Manual Add + BLE Kiosk Sync */}
-      <View style={styles.bottomBar}>
-        <TouchableOpacity
-          style={[
-            styles.addGoatButton,
-            Boolean(busyStatus) && styles.scanButtonDisabled,
-          ]}
-          disabled={Boolean(busyStatus)}
-          onPress={handleOpenCreateModal}
-          activeOpacity={0.8}
-        >
-          <Text style={styles.addGoatButtonText}>+ Add Goat</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[
-            styles.scanButton,
-            Boolean(busyStatus) && styles.scanButtonDisabled,
-          ]}
-          disabled={Boolean(busyStatus)}
-          onPress={() => setScannerOpen(true)}
-          activeOpacity={0.8}
-        >
-          <Text style={styles.scanButtonText} numberOfLines={1}>
-            Scan Kiosk QR
-          </Text>
-        </TouchableOpacity>
-      </View>
+        </>
+      ) : (
+        <FarmerOrdersView
+          transactions={transactions}
+          goats={goats}
+          payoutSettings={payoutSettings}
+          isOnline={isOnline}
+          filterListingId={ordersFilterListingId}
+          onClearFilter={() => setOrdersFilterListingId(null)}
+          onOpenPayoutModal={handleOpenPayoutModal}
+          onActionSuccess={handleOrderActionSuccess}
+        />
+      )}
 
       {/* Goat Detail / Create / Edit Modal */}
       <GoatDetailModal
         visible={createModalOpen || Boolean(selectedGoat)}
-        mode={createModalOpen ? 'create' : 'detail'}
+        mode={createModalOpen ? 'create' : 'view'}
         goat={createModalOpen ? null : selectedGoat}
+        payoutConfigured={Boolean(payoutSettings)}
+        openRequestCount={
+          selectedGoat?.listingId
+            ? openRequestsByListing[selectedGoat.listingId] ?? 0
+            : 0
+        }
         onClose={handleCloseDetailModal}
         onSaveRecord={handleSaveGoatRecord}
         onSaveListing={handleSaveMarketplaceListing}
+        onOpenPayoutModal={handleOpenPayoutModal}
+        onViewOrdersForListing={handleViewOrdersForListing}
+      />
+
+      {/* GCash Payout Setup / Edit Modal */}
+      <GcashPayoutModal
+        visible={payoutModalOpen}
+        farmerId={farmerId}
+        initialPayout={payoutSettings}
+        isOnline={isOnline}
+        reasonMessage={payoutModalReason}
+        onClose={handleClosePayoutModal}
+        onSaved={handlePayoutSaved}
       />
 
       {/* QR Code Scanner Overlay */}
@@ -970,14 +1336,14 @@ const styles = StyleSheet.create({
   header: {
     backgroundColor: COLORS.headerBg,
     paddingTop: TOP_PADDING,
-    paddingBottom: 14,
-    paddingHorizontal: 18,
-    borderBottomWidth: 2,
-    borderBottomColor: COLORS.headerBorder,
+    paddingBottom: 12,
+    paddingHorizontal: 16,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.cardBorder,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 12,
+    gap: 10,
   },
   titleBlock: {
     flex: 1,
@@ -988,7 +1354,7 @@ const styles = StyleSheet.create({
     width: 4,
     borderRadius: 2,
     backgroundColor: COLORS.brandTeal,
-    marginRight: 12,
+    marginRight: 10,
     marginVertical: 2,
   },
   headerInfo: {
@@ -997,30 +1363,110 @@ const styles = StyleSheet.create({
   },
   headerTitle: {
     color: COLORS.textPrimary,
-    fontSize: 20,
+    fontSize: 19,
     fontWeight: '700',
   },
   headerSub: {
     color: COLORS.textMuted,
-    fontSize: 12.5,
+    fontSize: 12,
     marginTop: 2,
   },
   headerFarmer: {
     color: COLORS.textSecondary,
     fontWeight: '600',
   },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  gcashHeaderBtn: {
+    backgroundColor: COLORS.gcashBlueSoft,
+    borderWidth: 1,
+    borderColor: COLORS.gcashBlueBorder,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  gcashHeaderBtnMissing: {
+    backgroundColor: COLORS.noticeBg,
+    borderColor: COLORS.noticeBorder,
+  },
+  gcashHeaderBtnText: {
+    color: COLORS.gcashBlueText,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  gcashHeaderBtnTextMissing: {
+    color: COLORS.noticeLabel,
+  },
   signOutButton: {
     backgroundColor: COLORS.canvasBg,
     borderWidth: 1,
     borderColor: COLORS.buttonBorder,
     borderRadius: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
   },
   signOutText: {
     color: COLORS.textPrimary,
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+
+  // --- Section Switcher ---
+  sectionSwitchBar: {
+    flexDirection: 'row',
+    backgroundColor: COLORS.headerBg,
+    borderBottomWidth: 2,
+    borderBottomColor: COLORS.headerBorder,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    gap: 8,
+  },
+  sectionTab: {
+    flex: 1,
+    paddingVertical: 9,
+    borderRadius: 10,
+    backgroundColor: COLORS.canvasBg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sectionTabActive: {
+    backgroundColor: COLORS.brandTeal,
+  },
+  sectionTabInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  sectionTabText: {
     fontSize: 13,
     fontWeight: '700',
+    color: COLORS.textSecondary,
+  },
+  sectionTabTextActive: {
+    color: '#FFFFFF',
+  },
+  sectionCountBadge: {
+    backgroundColor: COLORS.gcashBlue,
+    minWidth: 20,
+    height: 20,
+    borderRadius: 10,
+    paddingHorizontal: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sectionCountBadgeActive: {
+    backgroundColor: '#FFFFFF',
+  },
+  sectionCountText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  sectionCountTextActive: {
+    color: COLORS.brandTealHover,
   },
 
   // --- Sync & Connectivity Strip ---
@@ -1145,6 +1591,35 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
   },
+  payoutPromptBanner: {
+    backgroundColor: COLORS.gcashBlueSoft,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.gcashBlueBorder,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  payoutPromptText: {
+    flex: 1,
+    fontSize: 12.5,
+    color: '#1E3A8A',
+    fontWeight: '600',
+    lineHeight: 17,
+  },
+  payoutPromptBtn: {
+    backgroundColor: COLORS.gcashBlue,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  payoutPromptBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700',
+  },
   statusBanner: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1160,6 +1635,28 @@ const styles = StyleSheet.create({
     color: COLORS.brandTealHover,
     fontSize: 13,
     fontWeight: '700',
+  },
+  successBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: COLORS.weightBg,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.weightBorder,
+    paddingVertical: 9,
+    paddingHorizontal: 16,
+    gap: 10,
+  },
+  successBannerText: {
+    flex: 1,
+    color: COLORS.weightValue,
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  successDismissText: {
+    color: COLORS.weightValue,
+    fontSize: 12,
+    fontWeight: '800',
   },
   errorBanner: {
     flexDirection: 'row',
@@ -1222,6 +1719,20 @@ const styles = StyleSheet.create({
   cardImage: {
     width: '100%',
     height: '100%',
+  },
+  cardRequestPill: {
+    position: 'absolute',
+    top: 6,
+    left: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
+    backgroundColor: COLORS.gcashBlue,
+  },
+  cardRequestPillText: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#FFFFFF',
   },
   cardSyncPill: {
     position: 'absolute',

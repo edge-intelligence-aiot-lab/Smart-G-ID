@@ -1,5 +1,8 @@
 // smartgid-app/src/types/goat.ts
 
+export const PAYMENT_LOCK_DEFAULT_MINUTES = 120; // 2 hours
+export const PAYMENT_LOCK_DEV_MINUTES = 2; // Quick expiry window for dev/testing
+
 export type CameraAngle = 'Face' | 'LeftSide' | 'RightSide' | 'Rear';
 
 export const CAMERA_ANGLE_ORDER: CameraAngle[] = [
@@ -26,6 +29,52 @@ export const MARKETPLACE_STATUS_OPTIONS: readonly MarketplaceStatus[] = [
   'Pending',
   'Sold',
 ] as const;
+
+export type SaleChannel = 'online_portal';
+
+export type TransactionStatus =
+  | 'requested'
+  | 'awaiting_payment'
+  | 'paid'
+  | 'completed'
+  | 'declined'
+  | 'cancelled'
+  | 'expired';
+
+export const TRANSACTION_STATUS_OPTIONS: readonly TransactionStatus[] = [
+  'requested',
+  'awaiting_payment',
+  'paid',
+  'completed',
+  'declined',
+  'cancelled',
+  'expired',
+] as const;
+
+export type PaymentProvider = 'simulated_gcash';
+
+/**
+ * System Limitation: Only GCash is supported as a farmer payout receiver in this release.
+ */
+export type PayoutMethod = 'GCash';
+
+export interface FarmerPayoutSettings {
+  FarmerID: string;
+  Method: PayoutMethod;
+  AccountName: string;
+  AccountNumber: string;
+  UpdatedAt: string;
+}
+
+export interface Buyer {
+  BuyerID: string;
+  FullName: string;
+  Email: string;
+  ContactNumber: string;
+  Location: string;
+  CreatedAt: string;
+  UpdatedAt: string;
+}
 
 export type RecordSyncStatus = 'pending' | 'syncing' | 'synced' | 'failed';
 
@@ -67,14 +116,70 @@ export interface MarketplaceListing {
   Price: number;
   Status: MarketplaceStatus;
   ListedDate?: string;
+  /** Server-managed: ID of the currently approved transaction holding a payment lock */
+  ActiveTransactionId?: string | null;
+  /** Server-managed: Agreed price frozen when the farmer approved online payment */
+  LockedPrice?: number | null;
+  /** Server-managed: ISO timestamp when the active payment lock expires */
+  PaymentExpiresAt?: string | null;
+  /** Server-managed: Always 'online_portal' once sold */
+  SaleChannel?: SaleChannel | null;
+  /** Server-managed: ID of the finalized winning transaction */
+  SoldTransactionId?: string | null;
+  /** Server-managed: ISO timestamp when the sale was finalized */
+  SoldAt?: string | null;
 }
 
 /**
+ * Canonical Firestore document contract for Transactions/{transactionId}
+ * (matches cloud-edge database.ts).
+ */
+export interface Transaction {
+  TransactionID: string;
+  ListingID: string; // `LIST-{FarmerID}-{RFID_TagID}`
+  ProfileDocID: string; // `{FarmerID}-{RFID_TagID}`
+  FarmerID: string;
+  RFID_TagID: string;
+  /** Firebase Auth UID of the authenticated buyer */
+  BuyerID: string;
+  BuyerName: string;
+  BuyerPhone: string;
+  BuyerEmail?: string;
+  BuyerLocation?: string;
+  BuyerMessage?: string;
+  SaleChannel: SaleChannel;
+  Status: TransactionStatus;
+  ListedPrice: number;
+  AgreedPrice: number;
+  GoatNameSnapshot: string;
+  WeightSnapshot?: number;
+  ImageSnapshot?: string;
+  /** Farmer coordination contact-tracking flag inside net-edge */
+  FarmerContacted?: boolean;
+  FarmerContactedAt?: string | null;
+  PaymentProvider?: PaymentProvider | null;
+  PaymentReference?: string | null;
+  PaymentExpiresAt?: string | null;
+  CreatedAt: string; // Server-generated ISO timestamp (authoritative FIFO sort key)
+  ApprovedAt?: string | null;
+  PaidAt?: string | null;
+  CompletedAt?: string | null;
+  DeclinedAt?: string | null;
+  CancelledAt?: string | null;
+  DeclineReason?: string | null;
+}
+
+/**
+ * Offline cache map grouping FIFO-ordered buyer requests by `ListingID`.
+ */
+export type CachedListingTransactionsMap = Record<string, Transaction[]>;
+
+/**
  * Editable marketplace listing fields submitted from GoatDetailModal.
+ * Status is strictly server-managed (`Available` -> `Pending` -> `Sold`).
  */
 export interface MarketplaceListingUpdateInput {
   price: number;
-  status: MarketplaceStatus;
 }
 
 /**
@@ -90,7 +195,6 @@ export interface GoatRecordUpsertInput {
   Birthdate?: string;
   HealthNotes?: string;
   price: number;
-  marketplaceStatus: MarketplaceStatus;
 }
 
 /**
@@ -111,7 +215,16 @@ export interface GoatProfile extends LivestockProfile {
   price?: number;
   marketplaceStatus?: MarketplaceStatus;
   listedDate?: string;
-  /** True when local price/status edits are waiting to sync to Marketplace_Listings */
+  /** Local-only mirror of server-managed payment lock & sale state */
+  activeTransactionId?: string | null;
+  lockedPrice?: number | null;
+  paymentExpiresAt?: string | null;
+  saleChannel?: SaleChannel | null;
+  soldTransactionId?: string | null;
+  soldAt?: string | null;
+  /** Local-only cached count of active (`requested` / `awaiting_payment`) buyer requests */
+  openRequestCount?: number;
+  /** True when local price edits are waiting to sync to Marketplace_Listings */
   listingSyncPending?: boolean;
   /** True when no Marketplace_Listings/LIST-{FarmerID}-{RFID_TagID} document exists in Firestore */
   listingMissingInCloud?: boolean;
@@ -174,6 +287,19 @@ export interface EdgeBleGoatRecord {
   Status?: MarketplaceStatus | string;
   listedDate?: unknown;
   ListedDate?: unknown;
+  activeTransactionId?: string | null;
+  ActiveTransactionId?: string | null;
+  lockedPrice?: number | null;
+  LockedPrice?: number | null;
+  paymentExpiresAt?: unknown;
+  PaymentExpiresAt?: unknown;
+  saleChannel?: SaleChannel | null;
+  SaleChannel?: SaleChannel | null;
+  soldTransactionId?: string | null;
+  SoldTransactionId?: string | null;
+  soldAt?: unknown;
+  SoldAt?: unknown;
+  openRequestCount?: number;
   listingSyncPending?: boolean;
   listingMissingInCloud?: boolean;
   [key: string]: unknown;
@@ -212,11 +338,11 @@ export interface SyncQueueItem {
   lastError?: string;
   /** True when this queue entry represents a brand-new goat created in Net-edge */
   isCreate?: boolean;
-  /** True once Livestock_Profiles/{FarmerID}-{RFID_TagID} has been written to Firestore (prevents resurrecting deleted docs on retry) */
+  /** True once Livestock_Profiles/{FarmerID}-{RFID_TagID} has been written to Firestore */
   profileUploaded?: boolean;
   /** True when this operation should write a weight telemetry_logs entry */
   recordTelemetry?: boolean;
-  /** True when this operation carries explicit Price/Status values for Marketplace_Listings */
+  /** True when this operation carries explicit Price values for Marketplace_Listings */
   explicitListingUpdate?: boolean;
   /** Optional profile fields explicitly cleared by the farmer (removed via deleteField) */
   clearedFields?: ClearableProfileField[];
@@ -228,4 +354,5 @@ export interface SyncRunResult {
   lastSyncedAt: string | null;
   needsReauth: boolean;
   error?: string;
+  conflicts?: string[];
 }

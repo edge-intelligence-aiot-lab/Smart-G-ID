@@ -2,8 +2,10 @@
 import customtkinter as ctk
 import serial
 import os
+import re
 import json
 import shutil
+from datetime import datetime
 import config
 from config import BG_LIGHT, ESP32_PORT, BAUD_RATE
 
@@ -319,6 +321,7 @@ class SmartScaleApp(ctk.CTk):
             "breed": self.current_breed,
             "health": self.current_health,
             "date_saved": timestamp,
+            "sync_dirty": True,
         }
         if isinstance(self.active_account, dict):
             account_id = (
@@ -329,11 +332,132 @@ class SmartScaleApp(ctk.CTk):
             if account_id:
                 profile_data["account_id"] = str(account_id)
 
-        with open(os.path.join(save_dir, "profile.json"), "w") as f:
+        with open(os.path.join(save_dir, "profile.json"), "w", encoding="utf-8") as f:
             json.dump(profile_data, f, indent=4)
 
-        print(f"JSON Profile saved to: {save_dir}")
+        print(f"JSON Profile saved to: {save_dir} (sync_dirty=True)")
         self.reset_current_data()
+
+    def clone_test_goat_profile(self):
+        """Testing helper: clones an existing goat profile + all its images under a new name & unique RFID."""
+        if not self.testing:
+            raise RuntimeError("Clone Goat is disabled when TESTING = False.")
+
+        image_exts = (".jpg", ".jpeg", ".png", ".webp")
+        existing_rfids = set()
+        existing_names = set()
+        candidates = []
+
+        if os.path.exists(self.db_path):
+            for folder in sorted(os.listdir(self.db_path)):
+                if folder.startswith("."):
+                    continue
+                folder_path = os.path.join(self.db_path, folder)
+                if not os.path.isdir(folder_path):
+                    continue
+
+                profile_path = os.path.join(folder_path, "profile.json")
+                if not os.path.exists(profile_path):
+                    continue
+
+                try:
+                    with open(profile_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                except Exception as e:
+                    print(f"Skipping unreadable profile {profile_path}: {e}")
+                    continue
+
+                rfid_val = str(data.get("id") or folder.split("_")[0]).strip()
+                name_val = str(data.get("name") or "").strip()
+                if rfid_val:
+                    existing_rfids.add(rfid_val.lower())
+                if name_val:
+                    existing_names.add(name_val.lower())
+
+                img_files = [
+                    fname
+                    for fname in sorted(os.listdir(folder_path))
+                    if fname.lower().endswith(image_exts)
+                    and os.path.isfile(os.path.join(folder_path, fname))
+                ]
+                is_clone = rfid_val.upper().startswith("TEST-")
+                candidates.append(
+                    (len(img_files), not is_clone, folder_path, data, rfid_val, img_files)
+                )
+
+        # Prefer an original profile with the most images
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        source = candidates[0] if candidates else None
+
+        # Pick next unused RFID (TEST-001, TEST-002, ...)
+        idx = 1
+        while f"test-{idx:03d}" in existing_rfids:
+            idx += 1
+        new_rfid = f"TEST-{idx:03d}"
+
+        # Pick a distinct goat name based on the source goat
+        if source:
+            _, _, src_folder, src_data, src_rfid, src_images = source
+            raw_base = str(src_data.get("name") or "Test Goat").strip()
+            base_name = re.sub(r"\s+#\d+$", "", raw_base).strip() or "Test Goat"
+        else:
+            src_folder, src_data, src_rfid, src_images = None, {}, "", []
+            base_name = "Test Goat"
+
+        name_num = 2 if source else 1
+        new_name = f"{base_name} #{name_num}"
+        while new_name.lower() in existing_names:
+            name_num += 1
+            new_name = f"{base_name} #{name_num}"
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        save_dir = os.path.join(self.db_path, f"{new_rfid}_{timestamp}")
+        os.makedirs(save_dir, exist_ok=True)
+
+        # Copy all photos from the source profile and rename RFID prefixes so angles stay mapped
+        copied_images = 0
+        if src_folder and src_images:
+            src_prefix = f"{src_rfid}_" if src_rfid else ""
+            for fname in src_images:
+                if src_prefix and fname.startswith(src_prefix):
+                    dst_name = f"{new_rfid}_{fname[len(src_prefix):]}"
+                else:
+                    dst_name = fname
+                shutil.copy2(
+                    os.path.join(src_folder, fname),
+                    os.path.join(save_dir, dst_name),
+                )
+                copied_images += 1
+
+        profile_data = {
+            "name": new_name,
+            "id": new_rfid,
+            "weight": str(src_data.get("weight") or "25.00 kg"),
+            "gender": str(src_data.get("gender") or src_data.get("sex") or "Buck"),
+            "breed": str(src_data.get("breed") or "Boer"),
+            "health": str(src_data.get("health") or "Healthy"),
+            "date_saved": timestamp,
+            "sync_dirty": True,
+        }
+
+        if isinstance(self.active_account, dict):
+            account_id = (
+                self.active_account.get("id")
+                or self.active_account.get("email")
+                or self.active_account.get("name")
+            )
+            if account_id:
+                profile_data["account_id"] = str(account_id)
+        elif src_data.get("account_id"):
+            profile_data["account_id"] = str(src_data["account_id"])
+
+        with open(os.path.join(save_dir, "profile.json"), "w", encoding="utf-8") as f:
+            json.dump(profile_data, f, indent=4)
+
+        print(
+            f"[TEST] Cloned profile '{new_name}' ({new_rfid}) with {copied_images} image(s) -> {save_dir}"
+        )
+        return profile_data, copied_images
 
     def show_frame(self, cont_name):
         if self.current_frame_name and self.current_frame_name != cont_name:

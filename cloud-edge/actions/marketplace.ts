@@ -2,9 +2,17 @@
 
 import { adminDb } from "@/lib/firebaseAdmin";
 import {
+  releaseAllExpiredLocks,
+  releaseExpiredLockForListing,
+} from "@/lib/orderEngine";
+import { sanitizeFirestoreDoc } from "@/lib/serverAuth";
+import {
   buildListingId,
   buildProfileDocId,
   Farmer,
+  FarmerPayoutSettings,
+  isPaymentLockActive,
+  isValidGcashPayoutSettings,
   ListingWithProfile,
   LivestockProfile,
   MarketplaceListing,
@@ -12,33 +20,40 @@ import {
 } from "@/types/database";
 
 /**
- * Sanitizes Firestore documents into plain JSON objects to satisfy
- * Next.js Server Action serialization constraints.
+ * Attaches verified GCash payout status while preserving farmer ContactNumber
+ * so buyers can call or text for pre-payment coordination.
  */
-function sanitizeDoc<T>(data: any): T {
-  if (!data) return data;
-  const sanitized = { ...data };
-
-  for (const key of Object.keys(sanitized)) {
-    const value = sanitized[key];
-    if (value && typeof value === "object") {
-      // Check for Firestore Timestamp
-      if (typeof value.toDate === "function") {
-        sanitized[key] = value.toDate().toISOString();
-      } else if (value instanceof Date) {
-        sanitized[key] = value.toISOString();
-      }
-    }
-  }
-
-  return sanitized as T;
+function withPayoutStatus(
+  farmer: Farmer | null,
+  hasValidGcashPayout: boolean
+): Farmer | null {
+  if (!farmer) return null;
+  return {
+    ...farmer,
+    PayoutConfigured: hasValidGcashPayout,
+  };
 }
 
-/**
- * Returns true if a profile doc ID already follows the account-scoped
- * `{FarmerID}-{RFID_TagID}` format, preventing fallback lookups from
- * accidentally matching another farmer's legacy unscoped doc.
- */
+function mapMarketplaceListing(
+  id: string,
+  data: Record<string, any>
+): MarketplaceListing {
+  return sanitizeFirestoreDoc<MarketplaceListing>({
+    ListingID: id,
+    RFID_TagID: data.RFID_TagID,
+    Price: Number(data.Price),
+    Status: data.Status,
+    ListedDate: data.ListedDate || new Date().toISOString(),
+    ActiveTransactionId: data.ActiveTransactionId ?? null,
+    LockedPrice:
+      typeof data.LockedPrice === "number" ? data.LockedPrice : null,
+    PaymentExpiresAt: data.PaymentExpiresAt ?? null,
+    SaleChannel: data.SaleChannel ?? null,
+    SoldTransactionId: data.SoldTransactionId ?? null,
+    SoldAt: data.SoldAt ?? null,
+  });
+}
+
 function isAccountScopedProfileDocId(
   profileDocId: string,
   rfidTagId?: string
@@ -52,11 +67,16 @@ function isAccountScopedProfileDocId(
 
 /**
  * Server Action: Fetches all active/available marketplace listings
- * and joins each listing with its corresponding LivestockProfile and Farmer records.
+ * with farmer ContactNumber included and GCash payout status verified.
  */
 export async function getAvailableListings(): Promise<ListingWithProfile[]> {
   try {
-    // 1. Fetch available marketplace listings with resilient fallback timeout
+    // 1. Lazily release any expired online payment locks (best-effort)
+    await releaseAllExpiredLocks().catch((err) =>
+      console.warn("Expired lock sweep skipped:", err)
+    );
+
+    // 2. Fetch available marketplace listings with resilient fallback timeout
     const fetchPromise = adminDb
       .collection("Marketplace_Listings")
       .where("Status", "==", "Available")
@@ -72,19 +92,12 @@ export async function getAvailableListings(): Promise<ListingWithProfile[]> {
       return [];
     }
 
-    const listings: MarketplaceListing[] = listingsSnapshot.docs.map((doc) => {
-      const data = doc.data();
-      return sanitizeDoc<MarketplaceListing>({
-        ListingID: doc.id,
-        RFID_TagID: data.RFID_TagID,
-        Price: Number(data.Price),
-        Status: data.Status,
-        ListedDate: data.ListedDate || new Date().toISOString(),
-      });
-    });
+    const listings: MarketplaceListing[] = listingsSnapshot.docs.map((doc) =>
+      mapMarketplaceListing(doc.id, doc.data())
+    );
 
-    // 2. Deduplicate lookups by account-scoped Livestock_Profiles doc ID (`{FarmerID}-{RFID_TagID}`)
-    const lookupTargets = new Map<string, string>(); // profileDocId -> raw RFID_TagID
+    // 3. Deduplicate lookups by account-scoped Livestock_Profiles doc ID
+    const lookupTargets = new Map<string, string>();
     listings.forEach((listing) => {
       const profileDocId = profileDocIdFromListingId(listing.ListingID);
       if (!lookupTargets.has(profileDocId)) {
@@ -92,7 +105,7 @@ export async function getAvailableListings(): Promise<ListingWithProfile[]> {
       }
     });
 
-    // 3. Concurrently fetch all corresponding Livestock Profiles
+    // 4. Concurrently fetch Livestock Profiles
     const profileEntries = await Promise.all(
       Array.from(lookupTargets.entries()).map(
         async ([profileDocId, fallbackRfid]) => {
@@ -101,7 +114,6 @@ export async function getAvailableListings(): Promise<ListingWithProfile[]> {
             .doc(profileDocId)
             .get();
 
-          // Legacy fallback ONLY for old unscoped listing IDs (e.g., LIST-101)
           if (
             !doc.exists &&
             fallbackRfid &&
@@ -115,7 +127,10 @@ export async function getAvailableListings(): Promise<ListingWithProfile[]> {
           }
 
           if (!doc.exists) return [profileDocId, null] as const;
-          return [profileDocId, sanitizeDoc<LivestockProfile>(doc.data())] as const;
+          return [
+            profileDocId,
+            sanitizeFirestoreDoc<LivestockProfile>(doc.data()),
+          ] as const;
         }
       )
     );
@@ -127,7 +142,7 @@ export async function getAvailableListings(): Promise<ListingWithProfile[]> {
       }
     });
 
-    // 4. Concurrently fetch unique Farmer profiles
+    // 5. Concurrently fetch unique Farmer profiles + verify private GCash payout doc
     const farmerIds = Array.from(
       new Set(
         Array.from(profileMap.values())
@@ -136,23 +151,47 @@ export async function getAvailableListings(): Promise<ListingWithProfile[]> {
       )
     );
 
-    const farmerPromises = farmerIds.map(async (farmerId) => {
-      const doc = await adminDb.collection("Farmers").doc(farmerId).get();
-      if (!doc.exists) return null;
-      return sanitizeDoc<Farmer>(doc.data());
-    });
+    const rawFarmers = await Promise.all(
+      farmerIds.map(async (farmerId) => {
+        const [farmerDoc, payoutDoc] = await Promise.all([
+          adminDb.collection("Farmers").doc(farmerId).get(),
+          adminDb
+            .collection("Farmers")
+            .doc(farmerId)
+            .collection("private")
+            .doc("payout")
+            .get(),
+        ]);
 
-    const rawFarmers = await Promise.all(farmerPromises);
+        if (!farmerDoc.exists) return null;
+
+        const farmer = sanitizeFirestoreDoc<Farmer>(farmerDoc.data());
+        const payout = payoutDoc.exists
+          ? sanitizeFirestoreDoc<FarmerPayoutSettings>(payoutDoc.data())
+          : null;
+
+        return {
+          farmer,
+          hasValidGcashPayout: isValidGcashPayoutSettings(payout),
+        };
+      })
+    );
+
     const farmerMap = new Map<string, Farmer>();
-
-    rawFarmers.forEach((farmer) => {
-      if (farmer && farmer.FarmerID) {
-        farmerMap.set(farmer.FarmerID, farmer);
+    rawFarmers.forEach((entry) => {
+      if (entry?.farmer?.FarmerID) {
+        const resolvedFarmer = withPayoutStatus(
+          entry.farmer,
+          entry.hasValidGcashPayout
+        );
+        if (resolvedFarmer) {
+          farmerMap.set(entry.farmer.FarmerID, resolvedFarmer);
+        }
       }
     });
 
-    // 5. Join MarketplaceListing + LivestockProfile + Farmer by account-scoped doc ID
-    const joinedListings: ListingWithProfile[] = listings.map((listing) => {
+    // 6. Join MarketplaceListing + LivestockProfile + Farmer
+    return listings.map((listing) => {
       const profileDocId = profileDocIdFromListingId(listing.ListingID);
       const profile = profileMap.get(profileDocId) || null;
       const farmer = profile?.FarmerID
@@ -165,14 +204,11 @@ export async function getAvailableListings(): Promise<ListingWithProfile[]> {
         farmer,
       };
     });
-
-    return joinedListings;
   } catch (error) {
     console.warn(
       "Firestore connection not ready or credentials not configured. Serving local fallback listings for dev preview.",
       error
     );
-    // Graceful fallback for initial UI development preview
     return [
       {
         ListingID: buildListingId("FARMER-001", "RFID-982-0004128"),
@@ -204,6 +240,7 @@ export async function getAvailableListings(): Promise<ListingWithProfile[]> {
           FullName: "Mateo Alvarez",
           ContactNumber: "+63 917 555 0192",
           FarmLocation: "Batangas Highland Pastures, PH",
+          PayoutConfigured: true,
         },
       },
       {
@@ -236,6 +273,7 @@ export async function getAvailableListings(): Promise<ListingWithProfile[]> {
           FullName: "Mateo Alvarez",
           ContactNumber: "+63 917 555 0192",
           FarmLocation: "Batangas Highland Pastures, PH",
+          PayoutConfigured: true,
         },
       },
       {
@@ -268,6 +306,7 @@ export async function getAvailableListings(): Promise<ListingWithProfile[]> {
           FullName: "Mateo Alvarez",
           ContactNumber: "+63 917 555 0192",
           FarmLocation: "Batangas Highland Pastures, PH",
+          PayoutConfigured: true,
         },
       },
     ];
@@ -275,15 +314,15 @@ export async function getAvailableListings(): Promise<ListingWithProfile[]> {
 }
 
 /**
- * Server Action: Fetches complete individual details for a specific goat profile
- * by canonical ListingID (`LIST-{FarmerID}-{RFID_TagID}`), account-scoped
- * profile doc ID (`{FarmerID}-{RFID_TagID}`), or fallback raw RFID_TagID.
+ * Server Action: Fetches details for a specific goat (including `Pending` and `Sold`
+ * direct links) with farmer ContactNumber always included.
  */
-export async function getGoatDetails(id: string): Promise<ListingWithProfile | null> {
+export async function getGoatDetails(
+  id: string
+): Promise<ListingWithProfile | null> {
   const normalizedId = decodeURIComponent(id).trim();
 
   try {
-    // 1. Check if ID directly matches a Marketplace_Listings document
     const listingRef = adminDb.collection("Marketplace_Listings").doc(normalizedId);
     const listingSnap = await Promise.race([
       listingRef.get(),
@@ -298,18 +337,10 @@ export async function getGoatDetails(id: string): Promise<ListingWithProfile | n
     let rfidTag = normalizedId;
 
     if (listingSnap.exists) {
-      const data = listingSnap.data()!;
-      listingData = sanitizeDoc<MarketplaceListing>({
-        ListingID: listingSnap.id,
-        RFID_TagID: data.RFID_TagID,
-        Price: Number(data.Price),
-        Status: data.Status,
-        ListedDate: data.ListedDate || new Date().toISOString(),
-      });
+      listingData = mapMarketplaceListing(listingSnap.id, listingSnap.data()!);
       rfidTag = listingData.RFID_TagID;
       profileDocId = profileDocIdFromListingId(listingData.ListingID);
     } else {
-      // 2a. Check if normalizedId is an account-scoped profile doc ID (`{FarmerID}-{RFID}`)
       if (!normalizedId.startsWith("LIST-")) {
         const scopedListingSnap = await adminDb
           .collection("Marketplace_Listings")
@@ -317,20 +348,15 @@ export async function getGoatDetails(id: string): Promise<ListingWithProfile | n
           .get();
 
         if (scopedListingSnap.exists) {
-          const data = scopedListingSnap.data()!;
-          listingData = sanitizeDoc<MarketplaceListing>({
-            ListingID: scopedListingSnap.id,
-            RFID_TagID: data.RFID_TagID,
-            Price: Number(data.Price),
-            Status: data.Status,
-            ListedDate: data.ListedDate || new Date().toISOString(),
-          });
+          listingData = mapMarketplaceListing(
+            scopedListingSnap.id,
+            scopedListingSnap.data()!
+          );
           rfidTag = listingData.RFID_TagID;
           profileDocId = normalizedId;
         }
       }
 
-      // 2b. Fallback: check if normalizedId is a raw RFID_TagID in Marketplace_Listings
       if (!listingData) {
         const querySnap = await adminDb
           .collection("Marketplace_Listings")
@@ -340,27 +366,38 @@ export async function getGoatDetails(id: string): Promise<ListingWithProfile | n
 
         if (!querySnap.empty) {
           const doc = querySnap.docs[0];
-          const data = doc.data();
-          listingData = sanitizeDoc<MarketplaceListing>({
-            ListingID: doc.id,
-            RFID_TagID: data.RFID_TagID,
-            Price: Number(data.Price),
-            Status: data.Status,
-            ListedDate: data.ListedDate || new Date().toISOString(),
-          });
+          listingData = mapMarketplaceListing(doc.id, doc.data());
           rfidTag = listingData.RFID_TagID;
           profileDocId = profileDocIdFromListingId(listingData.ListingID);
         }
       }
     }
 
-    // 3. Fetch corresponding LivestockProfile using account-scoped doc ID first
+    // Lazily unlock if this direct-linked goat has an expired payment lock
+    if (
+      listingData &&
+      listingData.Status === "Pending" &&
+      listingData.ActiveTransactionId &&
+      !isPaymentLockActive(listingData)
+    ) {
+      const released = await releaseExpiredLockForListing(listingData.ListingID);
+      if (released) {
+        listingData = {
+          ...listingData,
+          Status: "Available",
+          ActiveTransactionId: null,
+          LockedPrice: null,
+          PaymentExpiresAt: null,
+        };
+      }
+    }
+
+    // Fetch corresponding LivestockProfile
     let profileDoc = await adminDb
       .collection("Livestock_Profiles")
       .doc(profileDocId)
       .get();
 
-    // Legacy fallback for old unscoped docs (only if profileDocId wasn't already scoped)
     if (
       !profileDoc.exists &&
       rfidTag &&
@@ -371,9 +408,8 @@ export async function getGoatDetails(id: string): Promise<ListingWithProfile | n
     }
 
     if (profileDoc.exists) {
-      profile = sanitizeDoc<LivestockProfile>(profileDoc.data());
+      profile = sanitizeFirestoreDoc<LivestockProfile>(profileDoc.data());
     } else if (!listingData) {
-      // Final fallback: lookup Livestock_Profiles by raw RFID_TagID field
       const profileQuery = await adminDb
         .collection("Livestock_Profiles")
         .where("RFID_TagID", "==", normalizedId)
@@ -381,11 +417,12 @@ export async function getGoatDetails(id: string): Promise<ListingWithProfile | n
         .get();
 
       if (!profileQuery.empty) {
-        profile = sanitizeDoc<LivestockProfile>(profileQuery.docs[0].data());
+        profile = sanitizeFirestoreDoc<LivestockProfile>(
+          profileQuery.docs[0].data()
+        );
       }
     }
 
-    // If profile was found directly without a listing, try loading its canonical listing
     if (profile && !listingData && profile.FarmerID && profile.RFID_TagID) {
       const canonicalListingId = buildListingId(
         profile.FarmerID,
@@ -397,29 +434,39 @@ export async function getGoatDetails(id: string): Promise<ListingWithProfile | n
         .get();
 
       if (canonicalListingSnap.exists) {
-        const data = canonicalListingSnap.data()!;
-        listingData = sanitizeDoc<MarketplaceListing>({
-          ListingID: canonicalListingSnap.id,
-          RFID_TagID: data.RFID_TagID,
-          Price: Number(data.Price),
-          Status: data.Status,
-          ListedDate: data.ListedDate || new Date().toISOString(),
-        });
+        listingData = mapMarketplaceListing(
+          canonicalListingSnap.id,
+          canonicalListingSnap.data()!
+        );
       }
     }
 
-    // 4. Fetch Farmer details
     let farmer: Farmer | null = null;
-    const farmerId = profile?.FarmerID;
-    if (farmerId) {
-      const farmerDoc = await adminDb.collection("Farmers").doc(farmerId).get();
+    if (profile?.FarmerID) {
+      const [farmerDoc, payoutDoc] = await Promise.all([
+        adminDb.collection("Farmers").doc(profile.FarmerID).get(),
+        adminDb
+          .collection("Farmers")
+          .doc(profile.FarmerID)
+          .collection("private")
+          .doc("payout")
+          .get(),
+      ]);
+
       if (farmerDoc.exists) {
-        farmer = sanitizeDoc<Farmer>(farmerDoc.data());
+        const payout = payoutDoc.exists
+          ? sanitizeFirestoreDoc<FarmerPayoutSettings>(payoutDoc.data())
+          : null;
+        farmer = withPayoutStatus(
+          sanitizeFirestoreDoc<Farmer>(farmerDoc.data()),
+          isValidGcashPayoutSettings(payout)
+        );
       }
     }
 
     if (listingData || profile) {
-      const resolvedRfid = listingData?.RFID_TagID || profile?.RFID_TagID || rfidTag;
+      const resolvedRfid =
+        listingData?.RFID_TagID || profile?.RFID_TagID || rfidTag;
       const resolvedListingId =
         listingData?.ListingID ||
         (profile?.FarmerID
@@ -427,20 +474,26 @@ export async function getGoatDetails(id: string): Promise<ListingWithProfile | n
           : `LIST-${resolvedRfid.slice(-4)}`);
 
       return {
+        ...(listingData || {
+          ListingID: resolvedListingId,
+          RFID_TagID: resolvedRfid,
+          Price: 300,
+          Status: "Available" as const,
+          ListedDate: new Date().toISOString(),
+        }),
         ListingID: resolvedListingId,
         RFID_TagID: resolvedRfid,
-        Price: listingData?.Price ?? 300,
-        Status: listingData?.Status || "Available",
-        ListedDate: listingData?.ListedDate || new Date().toISOString(),
         profile,
         farmer,
       };
     }
   } catch (error) {
-    console.warn("Firestore lookup failed or offline. Checking fallback listings:", error);
+    console.warn(
+      "Firestore lookup failed or offline. Checking fallback listings:",
+      error
+    );
   }
 
-  // Fallback to sample listings for dev preview
   const allListings = await getAvailableListings();
   const found = allListings.find(
     (l) =>
@@ -460,7 +513,7 @@ export async function getGoatDetails(id: string): Promise<ListingWithProfile | n
 
 /**
  * Convenience Server Action: Seeds realistic mock data into Firestore
- * if the database is fresh/empty. Useful for instant verification.
+ * if the database is fresh/empty, including a valid GCash payout receiver.
  */
 export async function seedInitialMarketplaceData(): Promise<{
   success: boolean;
@@ -477,18 +530,28 @@ export async function seedInitialMarketplaceData(): Promise<{
 
     const batch = adminDb.batch();
     const demoFarmerId = "FARMER-001";
+    const nowIso = new Date().toISOString();
 
-    // 1. Seed Farmer
     const farmerRef = adminDb.collection("Farmers").doc(demoFarmerId);
     batch.set(farmerRef, {
       FarmerID: demoFarmerId,
       FullName: "Mateo Alvarez",
       ContactNumber: "+63 917 555 0192",
       FarmLocation: "Batangas Highland Pastures, PH",
-      CreatedAt: new Date().toISOString(),
+      PayoutConfigured: true,
+      CreatedAt: nowIso,
     });
 
-    // 2. Seed Sample Livestock Profiles (account-scoped doc IDs)
+    const payoutRef = farmerRef.collection("private").doc("payout");
+    const demoPayout: FarmerPayoutSettings = {
+      FarmerID: demoFarmerId,
+      Method: "GCash",
+      AccountName: "Mateo Alvarez",
+      AccountNumber: "+639175550192",
+      UpdatedAt: nowIso,
+    };
+    batch.set(payoutRef, demoPayout);
+
     const sampleGoats = [
       {
         RFID_TagID: "RFID-982-0004128",
@@ -500,7 +563,7 @@ export async function seedInitialMarketplaceData(): Promise<{
         Birthdate: "2024-03-15",
         ImageFile:
           "https://images.unsplash.com/photo-1524024973431-2ad916746881?auto=format&fit=crop&w=800&q=80",
-        DateRecorded: new Date().toISOString(),
+        DateRecorded: nowIso,
         sync_status: true,
         DeviceID: "ESP32-S3-GATEWAY-A",
       },
@@ -514,7 +577,7 @@ export async function seedInitialMarketplaceData(): Promise<{
         Birthdate: "2024-06-20",
         ImageFile:
           "https://images.unsplash.com/photo-1548767797-d8c844163c4c?auto=format&fit=crop&w=800&q=80",
-        DateRecorded: new Date().toISOString(),
+        DateRecorded: nowIso,
         sync_status: true,
         DeviceID: "ESP32-S3-GATEWAY-A",
       },
@@ -528,7 +591,7 @@ export async function seedInitialMarketplaceData(): Promise<{
         Birthdate: "2024-04-10",
         ImageFile:
           "https://images.unsplash.com/photo-1588943211346-0908a1fb0b01?auto=format&fit=crop&w=800&q=80",
-        DateRecorded: new Date().toISOString(),
+        DateRecorded: nowIso,
         sync_status: true,
         DeviceID: "ESP32-S3-GATEWAY-B",
       },
@@ -540,28 +603,27 @@ export async function seedInitialMarketplaceData(): Promise<{
       batch.set(ref, goat);
     });
 
-    // 3. Seed Marketplace Listings (account-scoped ListingIDs)
     const sampleListings: MarketplaceListing[] = [
       {
         ListingID: buildListingId(demoFarmerId, "RFID-982-0004128"),
         RFID_TagID: "RFID-982-0004128",
         Price: 320,
         Status: "Available",
-        ListedDate: new Date().toISOString(),
+        ListedDate: nowIso,
       },
       {
         ListingID: buildListingId(demoFarmerId, "RFID-982-0007891"),
         RFID_TagID: "RFID-982-0007891",
         Price: 245,
         Status: "Available",
-        ListedDate: new Date().toISOString(),
+        ListedDate: nowIso,
       },
       {
         ListingID: buildListingId(demoFarmerId, "RFID-982-0003450"),
         RFID_TagID: "RFID-982-0003450",
         Price: 285,
         Status: "Available",
-        ListedDate: new Date().toISOString(),
+        ListedDate: nowIso,
       },
     ];
 
@@ -604,16 +666,18 @@ export async function saveFarmerProfile(
     }
 
     const docRef = adminDb.collection("Farmers").doc(FarmerID);
-    await docRef.set(
-      {
-        FarmerID,
-        FullName: FullName.trim(),
-        ContactNumber: ContactNumber.trim(),
-        FarmLocation: FarmLocation.trim(),
-        CreatedAt: farmerData.CreatedAt || new Date().toISOString(),
-      },
-      { merge: true }
-    );
+    const payload: Record<string, any> = {
+      FarmerID,
+      FullName: FullName.trim(),
+      ContactNumber: ContactNumber.trim(),
+      FarmLocation: FarmLocation.trim(),
+      CreatedAt: farmerData.CreatedAt || new Date().toISOString(),
+    };
+    if (typeof farmerData.PayoutConfigured === "boolean") {
+      payload.PayoutConfigured = farmerData.PayoutConfigured;
+    }
+
+    await docRef.set(payload, { merge: true });
 
     return { success: true };
   } catch (err: any) {

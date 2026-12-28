@@ -13,6 +13,7 @@ import {
   EDGE_LOCAL_NAME,
   EDGE_SERVICE_UUID,
   EdgeQrPayload,
+  EdgeSyncPayload,
   EOF_MARKER,
   LOGIN_CHAR_UUID,
 } from '../constants/ble';
@@ -356,7 +357,7 @@ async function negotiateHighSpeedLink(
 export async function fetchPayloadFromEdgeDevice(
   qr: EdgeQrPayload,
   onStatus?: (status: string) => void
-): Promise<Record<string, unknown>> {
+): Promise<EdgeSyncPayload> {
   await ensureBlePermissions();
 
   const btState = await bleManager.state();
@@ -485,9 +486,9 @@ export async function fetchPayloadFromEdgeDevice(
     }
 
     onStatus?.('Parsing goat inventory...');
-    let parsed: Record<string, unknown>;
+    let parsed: EdgeSyncPayload;
     try {
-      parsed = JSON.parse(rawJsonString) as Record<string, unknown>;
+      parsed = JSON.parse(rawJsonString) as EdgeSyncPayload;
     } catch {
       throw new Error('Received corrupted JSON payload from Raspberry Pi.');
     }

@@ -377,11 +377,17 @@ class SyncQrScreen(ctk.CTkFrame):
         sess_s = snap.get("session_elapsed_s", 0.0)
         ble_s = snap.get("handoff_elapsed_s", 0.0)
         kb = snap.get("payload_bytes", 0) / 1024.0
+        sent = snap.get("goats", 0)
+        skipped = snap.get("skipped_goats", 0)
 
         if phase in ("authenticated", "streaming", "waiting_ack"):
             stage = phase.replace("_", " ").upper()
+            if phase in ("streaming", "waiting_ack"):
+                delta_tag = f" ({sent} SENT, {skipped} SKIP)"
+            else:
+                delta_tag = ""
             self._set_timer_display(
-                f"TEST MODE  •  SYNC {stage}",
+                f"TEST MODE  •  SYNC {stage}{delta_tag}",
                 f"BLE: {ble_s:5.2f}s  |  {kb:5.1f} KB  |  Total: {sess_s:5.1f}s",
                 self.BRAND_TEAL_SOFT,
                 self.BRAND_TEAL_BORDER,
@@ -407,12 +413,16 @@ class SyncQrScreen(ctk.CTkFrame):
             return
 
         trial = timing.get("trial", 0)
+        sent = timing.get("goats", 0)
+        skipped = timing.get("skipped_goats", 0)
         pure_s = timing.get("pure_ble_handoff_s", 0.0)
         tx_s = timing.get("ble_transfer_s", 0.0)
         prep_s = timing.get("prep_or_apply_s", 0.0)
         qr_s = timing.get("qr_to_auth_s", 0.0)
+
+        delta_tag = f"{sent} SENT, {skipped} SKIP" if skipped > 0 else f"{sent} SENT"
         self._set_timer_display(
-            f"SYNC DONE (TRIAL #{trial})  •  LOGGED TO CSV",
+            f"SYNC DONE #{trial} ({delta_tag})  •  CSV LOGGED",
             f"BLE: {pure_s:.2f}s | TX: {tx_s:.2f}s | Prep: {prep_s:.2f}s | QR: {qr_s:.2f}s",
             self.SUCCESS_BG,
             self.SUCCESS_BORDER,

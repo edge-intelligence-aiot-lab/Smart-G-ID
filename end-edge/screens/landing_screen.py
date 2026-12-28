@@ -153,6 +153,22 @@ class LandingScreen(ctk.CTkFrame):
             command=lambda: self.controller.show_frame("SyncQrScreen"),
         ).pack(side="right", padx=(0, 8), pady=20)
 
+        if bool(getattr(self.controller, "testing", False)):
+            ctk.CTkButton(
+                header,
+                text="+ Clone Goat",
+                width=116,
+                height=44,
+                corner_radius=10,
+                font=self.btn_font,
+                fg_color="#F5F3FF",
+                hover_color="#EDE9FE",
+                text_color="#5B21B6",
+                border_width=1,
+                border_color="#8B5CF6",
+                command=self.on_clone_goat_clicked,
+            ).pack(side="right", padx=(0, 8), pady=20)
+
         # Left-side title & status
         title_box = ctk.CTkFrame(header, fg_color="transparent")
         title_box.pack(side="left", fill="y", padx=(20, 10), pady=16)
@@ -216,6 +232,22 @@ class LandingScreen(ctk.CTkFrame):
         self._all_goats = self._load_goats_from_disk()
         self._render_grid()
         self.scroll_frame._parent_canvas.yview_moveto(0)
+
+    def on_clone_goat_clicked(self):
+        if not getattr(self.controller, "testing", False):
+            return
+        try:
+            profile, img_count = self.controller.clone_test_goat_profile()
+            self._all_goats = self._load_goats_from_disk()
+            self._render_grid()
+            self.account_label.configure(
+                text=f"Cloned {profile['name']} ({profile['id']}, {img_count} imgs)"
+            )
+            self.after(3000, self.update_account_badge)
+        except Exception as e:
+            print(f"Failed to clone test goat: {e}")
+            self.account_label.configure(text=f"Clone failed: {e}")
+            self.after(3000, self.update_account_badge)
 
     def update_account_badge(self):
         account = getattr(self.controller, "active_account", None)

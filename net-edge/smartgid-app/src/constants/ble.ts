@@ -9,11 +9,21 @@ export const ACK_PAYLOAD = 'ACK';
 
 export const LOGIN_CHAR_UUID = '12345678-1234-5678-1234-56789abcdef4';
 
+export type EdgeSyncMode = 'delta' | 'full';
+
 export interface EdgeQrPayload {
   mac: string;
   token: string;
   deviceId: string;
   type?: 'sync' | 'login';
+}
+
+export interface EdgeSyncPayload {
+  syncMode?: EdgeSyncMode;
+  goats?: Record<string, unknown>[];
+  skippedCount?: number;
+  totalLocalCount?: number;
+  [key: string]: unknown;
 }
 
 export interface QueuedEdgeRecord {

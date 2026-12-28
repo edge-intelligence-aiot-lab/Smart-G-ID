@@ -9,9 +9,11 @@ import {
   getDocs,
   query,
   setDoc,
+  updateDoc,
   where,
 } from 'firebase/firestore';
 import { auth, db } from './firebase';
+import { fetchGcashPayoutSettings } from './farmerPayout';
 import {
   CAMERA_ANGLE_ORDER,
   CameraAngle,
@@ -25,6 +27,7 @@ import {
   MarketplaceListingUpdateInput,
   MarketplaceStatus,
   RecordSyncStatus,
+  SaleChannel,
   SyncQueueItem,
   SyncQueueOperation,
   SyncRunResult,
@@ -170,6 +173,23 @@ function normalizeOptionalText(val?: string | null): string {
   return (val ?? '').trim();
 }
 
+function normalizeNullableString(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeNullableNumber(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.max(0, Math.round(raw * 100) / 100);
+  }
+  return null;
+}
+
+function normalizeSaleChannel(raw: unknown): SaleChannel | null {
+  return raw === 'online_portal' ? 'online_portal' : null;
+}
+
 /**
  * Checks actual internet reachability, not just local Wi-Fi association
  * (e.g., when connected to an offline end-edge access point).
@@ -295,6 +315,12 @@ function normalizeIsoDate(raw: unknown, fallback: string): string {
   }
 
   return fallback;
+}
+
+function normalizeNullableIsoDate(raw: unknown): string | null {
+  if (!raw) return null;
+  const resolved = normalizeIsoDate(raw, '');
+  return resolved || null;
 }
 
 /**
@@ -535,6 +561,44 @@ function normalizeGoatRecord(
     ? normalizeIsoDate(rawListedDate, fallbackIso)
     : undefined;
 
+  const resolvedActiveTxId =
+    raw.activeTransactionId !== undefined ||
+    raw.ActiveTransactionId !== undefined
+      ? normalizeNullableString(
+          raw.activeTransactionId ?? raw.ActiveTransactionId
+        )
+      : prev?.activeTransactionId ?? null;
+
+  const resolvedLockedPrice =
+    raw.lockedPrice !== undefined || raw.LockedPrice !== undefined
+      ? normalizeNullableNumber(raw.lockedPrice ?? raw.LockedPrice)
+      : prev?.lockedPrice ?? null;
+
+  const resolvedPaymentExpiresAt =
+    raw.paymentExpiresAt !== undefined || raw.PaymentExpiresAt !== undefined
+      ? normalizeNullableIsoDate(raw.paymentExpiresAt ?? raw.PaymentExpiresAt)
+      : prev?.paymentExpiresAt ?? null;
+
+  const resolvedSaleChannel =
+    raw.saleChannel !== undefined || raw.SaleChannel !== undefined
+      ? normalizeSaleChannel(raw.saleChannel ?? raw.SaleChannel)
+      : prev?.saleChannel ?? null;
+
+  const resolvedSoldTxId =
+    raw.soldTransactionId !== undefined || raw.SoldTransactionId !== undefined
+      ? normalizeNullableString(raw.soldTransactionId ?? raw.SoldTransactionId)
+      : prev?.soldTransactionId ?? null;
+
+  const resolvedSoldAt =
+    raw.soldAt !== undefined || raw.SoldAt !== undefined
+      ? normalizeNullableIsoDate(raw.soldAt ?? raw.SoldAt)
+      : prev?.soldAt ?? null;
+
+  const resolvedOpenRequestCount =
+    typeof raw.openRequestCount === 'number'
+      ? raw.openRequestCount
+      : prev?.openRequestCount;
+
   const resolvedListingSyncPending =
     options?.listingSyncPending !== undefined
       ? options.listingSyncPending
@@ -567,6 +631,15 @@ function normalizeGoatRecord(
     price: resolvedPrice,
     marketplaceStatus: resolvedMarketplaceStatus,
     ...(resolvedListedDate ? { listedDate: resolvedListedDate } : {}),
+    activeTransactionId: resolvedActiveTxId,
+    lockedPrice: resolvedLockedPrice,
+    paymentExpiresAt: resolvedPaymentExpiresAt,
+    saleChannel: resolvedSaleChannel,
+    soldTransactionId: resolvedSoldTxId,
+    soldAt: resolvedSoldAt,
+    ...(typeof resolvedOpenRequestCount === 'number'
+      ? { openRequestCount: resolvedOpenRequestCount }
+      : {}),
     listingSyncPending: resolvedListingSyncPending,
     listingMissingInCloud: resolvedListingMissing,
     ...(rawReasons && rawReasons.length > 0
@@ -575,6 +648,54 @@ function normalizeGoatRecord(
   };
 
   return profile;
+}
+
+function parseRemoteListingDoc(
+  raw: Record<string, unknown>,
+  listingId: string,
+  fallbackRfid: string
+): MarketplaceListing {
+  const nowIso = new Date().toISOString();
+  const existingRfid =
+    typeof raw.RFID_TagID === 'string' ? raw.RFID_TagID.trim() : '';
+
+  return {
+    ListingID:
+      typeof raw.ListingID === 'string' && raw.ListingID.trim()
+        ? raw.ListingID.trim()
+        : listingId,
+    RFID_TagID: existingRfid || fallbackRfid,
+    Price: parsePrice(raw.Price, 0),
+    Status: normalizeMarketplaceStatus(raw.Status, 'Available'),
+    ListedDate: raw.ListedDate ? normalizeIsoDate(raw.ListedDate, nowIso) : '',
+    ActiveTransactionId: normalizeNullableString(raw.ActiveTransactionId),
+    LockedPrice: normalizeNullableNumber(raw.LockedPrice),
+    PaymentExpiresAt: normalizeNullableIsoDate(raw.PaymentExpiresAt),
+    SaleChannel: normalizeSaleChannel(raw.SaleChannel),
+    SoldTransactionId: normalizeNullableString(raw.SoldTransactionId),
+    SoldAt: normalizeNullableIsoDate(raw.SoldAt),
+  };
+}
+
+function applyListingFieldsToGoat(
+  goat: GoatProfile,
+  listing: MarketplaceListing
+): GoatProfile {
+  return {
+    ...goat,
+    listingId: listing.ListingID,
+    price: listing.Price,
+    marketplaceStatus: listing.Status,
+    ...(listing.ListedDate ? { listedDate: listing.ListedDate } : {}),
+    activeTransactionId: listing.ActiveTransactionId ?? null,
+    lockedPrice: listing.LockedPrice ?? null,
+    paymentExpiresAt: listing.PaymentExpiresAt ?? null,
+    saleChannel: listing.SaleChannel ?? null,
+    soldTransactionId: listing.SoldTransactionId ?? null,
+    soldAt: listing.SoldAt ?? null,
+    listingSyncPending: false,
+    listingMissingInCloud: false,
+  };
 }
 
 /**
@@ -698,24 +819,10 @@ function buildFirestoreProfile(
   return baseDoc;
 }
 
-function listingNeedsWrite(
-  existing: Record<string, unknown>,
-  target: MarketplaceListing
-): boolean {
-  return (
-    existing.ListingID !== target.ListingID ||
-    existing.RFID_TagID !== target.RFID_TagID ||
-    typeof existing.Price !== 'number' ||
-    existing.Price !== target.Price ||
-    existing.Status !== target.Status ||
-    typeof existing.ListedDate !== 'string' ||
-    existing.ListedDate !== target.ListedDate
-  );
-}
-
 interface EnsureListingResult {
   listing: MarketplaceListing | null;
   wrote: boolean;
+  conflict?: string;
   error?: string;
 }
 
@@ -752,19 +859,9 @@ async function fetchRemoteListingReadOnly(
       };
     }
 
-    const nowIso = new Date().toISOString();
-    const listing: MarketplaceListing = {
-      ListingID:
-        typeof raw.ListingID === 'string' && raw.ListingID.trim()
-          ? raw.ListingID.trim()
-          : listingId,
-      RFID_TagID: existingRfid || rfidTagId,
-      Price: parsePrice(raw.Price, 0),
-      Status: normalizeMarketplaceStatus(raw.Status, 'Available'),
-      ListedDate: raw.ListedDate ? normalizeIsoDate(raw.ListedDate, nowIso) : '',
+    return {
+      listing: parseRemoteListingDoc(raw, listingId, rfidTagId),
     };
-
-    return { listing };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.warn(`[Firestore] Listing read failed for ${listingId}:`, message);
@@ -776,15 +873,20 @@ async function fetchRemoteListingReadOnly(
 }
 
 /**
- * Writes or updates Marketplace_Listings/{LIST-FarmerID-RFID} ONLY during explicit queue uploads.
+ * Writes or updates Marketplace_Listings/{LIST-FarmerID-RFID} ONLY during explicit
+ * queue uploads, strictly obeying Pure Online GCash rules:
+ * - Creating a listing requires a valid GCash payout config and sets Status = 'Available'
+ * - Updating an existing listing ONLY mutates `Price` and ONLY while Status === 'Available'
+ * - If the listing is already Pending or Sold in Firestore, returns a `conflict` instead
+ *   of attempting a rule-rejected write.
  */
 async function ensureRemoteListingForProfile(
   farmerId: string,
   goat: GoatProfile,
   options: {
     allowCreate: boolean;
-    allowRepair: boolean;
     explicitUpdate: boolean;
+    payoutConfigured: boolean;
   }
 ): Promise<EnsureListingResult> {
   const rawRfid = goat.RFID_TagID.trim();
@@ -804,11 +906,21 @@ async function ensureRemoteListingForProfile(
         return { listing: null, wrote: false };
       }
 
+      if (!options.payoutConfigured) {
+        return {
+          listing: null,
+          wrote: false,
+          error:
+            'Configure your GCash payout receiver before publishing marketplace listings.',
+        };
+      }
+
+      // Client create MUST only include farmer-owned fields and Status: 'Available'
       const newListing: MarketplaceListing = {
         ListingID: listingId,
         RFID_TagID: rawRfid,
         Price: parsePrice(goat.price, 0),
-        Status: normalizeMarketplaceStatus(goat.marketplaceStatus, 'Available'),
+        Status: 'Available',
         ListedDate: goat.listedDate ?? goat.DateRecorded ?? nowIso,
       };
 
@@ -835,40 +947,46 @@ async function ensureRemoteListingForProfile(
       };
     }
 
-    const preservedListedDate = rawExisting.ListedDate
-      ? normalizeIsoDate(rawExisting.ListedDate, goat.listedDate ?? nowIso)
-      : goat.listedDate ?? goat.DateRecorded ?? nowIso;
+    const remoteListing = parseRemoteListingDoc(rawExisting, listingId, rawRfid);
 
-    const existingPrice = parsePrice(rawExisting.Price, 0);
-    const existingStatus = normalizeMarketplaceStatus(
-      rawExisting.Status,
-      'Available'
-    );
-
-    const targetListing: MarketplaceListing = {
-      ListingID: listingId,
-      RFID_TagID: rawRfid,
-      Price: options.explicitUpdate ? parsePrice(goat.price, 0) : existingPrice,
-      Status: options.explicitUpdate
-        ? normalizeMarketplaceStatus(goat.marketplaceStatus, 'Available')
-        : existingStatus,
-      ListedDate: preservedListedDate,
-    };
-
-    const shouldWrite =
-      (options.explicitUpdate || options.allowRepair) &&
-      listingNeedsWrite(rawExisting, targetListing);
-
-    if (shouldWrite) {
-      await withTimeout(
-        setDoc(listingRef, targetListing, { merge: true }),
-        FIRESTORE_TIMEOUT_MS,
-        `Update listing ${listingId}`
-      );
-      return { listing: targetListing, wrote: true };
+    if (!options.explicitUpdate) {
+      return { listing: remoteListing, wrote: false };
     }
 
-    return { listing: targetListing, wrote: false };
+    const targetPrice = parsePrice(goat.price, 0);
+
+    // Server-managed lock/sale guard: never attempt client writes on Pending or Sold listings
+    if (remoteListing.Status !== 'Available') {
+      const priceDiffered = Math.abs(remoteListing.Price - targetPrice) > 0.001;
+      return {
+        listing: remoteListing,
+        wrote: false,
+        ...(priceDiffered
+          ? {
+              conflict: `Price edit for ${goat.GoatName} (${rawRfid}) was skipped because the listing is currently ${remoteListing.Status} in the marketplace.`,
+            }
+          : {}),
+      };
+    }
+
+    if (Math.abs(remoteListing.Price - targetPrice) > 0.001) {
+      // Strictly update ONLY Price so Firestore rules never see Status or server-managed keys
+      await withTimeout(
+        updateDoc(listingRef, { Price: targetPrice }),
+        FIRESTORE_TIMEOUT_MS,
+        `Update listing price ${listingId}`
+      );
+
+      return {
+        listing: {
+          ...remoteListing,
+          Price: targetPrice,
+        },
+        wrote: true,
+      };
+    }
+
+    return { listing: remoteListing, wrote: false };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.warn(`[Firestore] Listing sync failed for ${listingId}:`, message);
@@ -1226,18 +1344,28 @@ let resyncRequested = false;
 /**
  * Ingests BLE payload records from the Raspberry Pi 5 kiosk, normalizes them
  * to the canonical LivestockProfile + Marketplace_Listings mirror, queues them
- * offline-first in AsyncStorage, and triggers cloud sync when online.
+ * offline-first in AsyncStorage, returns immediately so the UI reflects the
+ * scan without waiting on Firestore, and runs cloud sync in the background.
  */
 export async function ingestBlePayloadToInventory(
   payload: Record<string, unknown>,
   deviceId: string,
-  farmerId: string
+  farmerId: string,
+  onBackgroundSyncDone?: (result: SyncRunResult) => void
 ): Promise<SyncRunResult> {
+  const isDeltaEnvelope = payload.syncMode === 'delta';
   const incomingRaw: EdgeBleGoatRecord[] = Array.isArray(payload.goats)
     ? (payload.goats as EdgeBleGoatRecord[])
     : Array.isArray(payload.inventory)
     ? (payload.inventory as EdgeBleGoatRecord[])
+    : isDeltaEnvelope
+    ? []
     : [payload as EdgeBleGoatRecord];
+
+  // 0-change delta sync: skip redundant AsyncStorage rewrites and proceed to cloud verification
+  if (incomingRaw.length === 0) {
+    return syncPendingRecords(farmerId);
+  }
 
   await withStorageLock(async () => {
     const existingGoats = await loadLocalGoats(farmerId);
@@ -1246,6 +1374,7 @@ export async function ingestBlePayloadToInventory(
     );
     const queue = await loadSyncQueue(farmerId);
     const collectedAt = new Date().toISOString();
+    let ingestedCount = 0;
 
     for (const item of incomingRaw) {
       const rfid = String(item.RFID_TagID ?? item.id ?? item.rfid ?? '').trim();
@@ -1253,9 +1382,7 @@ export async function ingestBlePayloadToInventory(
 
       const hasExplicitPrice =
         item.price !== undefined || item.Price !== undefined;
-      const hasExplicitStatus =
-        item.marketplaceStatus !== undefined || item.Status !== undefined;
-      const explicitListingUpdate = hasExplicitPrice || hasExplicitStatus;
+      const explicitListingUpdate = hasExplicitPrice;
 
       const recordId = generateRecordUuid();
       const prev = goatMap.get(rfid);
@@ -1276,10 +1403,13 @@ export async function ingestBlePayloadToInventory(
       // Always bind imported BLE records to the signed-in farmer account
       goatRecord.FarmerID = farmerId;
       goatRecord.listingId = buildListingId(farmerId, rfid);
+      // Never let kiosk payloads override server-managed listing status
+      goatRecord.marketplaceStatus = prev?.marketplaceStatus ?? 'Available';
       goatRecord.syncMismatchReasons = [
         'Queued from kiosk — waiting for database sync',
       ];
       goatMap.set(rfid, goatRecord);
+      ingestedCount += 1;
 
       queue.push({
         recordId,
@@ -1297,6 +1427,10 @@ export async function ingestBlePayloadToInventory(
       });
     }
 
+    if (ingestedCount === 0) {
+      return;
+    }
+
     const updatedGoats = Array.from(goatMap.values()).sort((a, b) =>
       b.DateRecorded.localeCompare(a.DateRecorded)
     );
@@ -1305,14 +1439,27 @@ export async function ingestBlePayloadToInventory(
     await saveSyncQueue(farmerId, queue);
   });
 
-  return syncPendingRecords(farmerId);
+  const [goats, pendingCount, lastSyncedAt] = await Promise.all([
+    loadLocalGoats(farmerId),
+    getPendingSyncCount(farmerId),
+    getLastSuccessfulSync(farmerId),
+  ]);
+
+  void syncPendingRecords(farmerId)
+    .then((synced) => {
+      onBackgroundSyncDone?.(synced);
+    })
+    .catch((err) => {
+      console.warn('[SyncQueue] Background BLE sync failed:', err);
+    });
+
+  return { goats, pendingCount, lastSyncedAt, needsReauth: false };
 }
 
 /**
  * Primary Net-edge create & edit entry point for both Livestock_Profiles
- * and Marketplace_Listings. Saves locally immediately, routes listing-only
- * edits to `listing_update`, logs weight telemetry only on create or when
- * Weight changes, and triggers cloud sync when online.
+ * and Marketplace_Listings. Status is strictly server-managed (`Available`
+ * on create, locked while `Pending` or `Sold`).
  */
 export async function upsertGoatFromApp(
   farmerId: string,
@@ -1332,10 +1479,6 @@ export async function upsertGoatFromApp(
   const nextBirthdate = input.Birthdate?.trim() ?? '';
   const nextHealthNotes = input.HealthNotes?.trim() ?? '';
   const nextPrice = parsePrice(input.price, 0);
-  const nextStatus = normalizeMarketplaceStatus(
-    input.marketplaceStatus,
-    'Available'
-  );
 
   const skipped = await withStorageLock(async () => {
     const existingGoats = await loadLocalGoats(farmerId);
@@ -1370,8 +1513,14 @@ export async function upsertGoatFromApp(
         recordId,
         listingId: buildListingId(farmerId, rfid),
         price: nextPrice,
-        marketplaceStatus: nextStatus,
+        marketplaceStatus: 'Available',
         listedDate: nowIso,
+        activeTransactionId: null,
+        lockedPrice: null,
+        paymentExpiresAt: null,
+        saleChannel: null,
+        soldTransactionId: null,
+        soldAt: null,
         listingSyncPending: true,
         listingMissingInCloud: false,
         syncMismatchReasons: ['Not yet saved in database'],
@@ -1410,10 +1559,8 @@ export async function upsertGoatFromApp(
     const prevBirthdate = target.Birthdate?.trim() ?? '';
     const prevHealthNotes = target.HealthNotes?.trim() ?? '';
     const prevPrice = parsePrice(target.price, 0);
-    const prevStatus = normalizeMarketplaceStatus(
-      target.marketplaceStatus,
-      'Available'
-    );
+    const currentStatus: MarketplaceStatus =
+      target.marketplaceStatus ?? 'Available';
 
     const weightChanged = Math.abs(nextWeight - target.Weight) > 0.001;
     const profileChanged =
@@ -1423,10 +1570,18 @@ export async function upsertGoatFromApp(
       weightChanged ||
       nextBirthdate !== prevBirthdate ||
       nextHealthNotes !== prevHealthNotes;
+
+    const priceChanged = Math.abs(nextPrice - prevPrice) > 0.001;
     const listingChanged =
       Boolean(options.forceListingSave && target.listingMissingInCloud) ||
-      Math.abs(nextPrice - prevPrice) > 0.001 ||
-      nextStatus !== prevStatus;
+      priceChanged;
+
+    // Protect server-managed Pending/Sold listings from price changes
+    if (listingChanged && currentStatus !== 'Available') {
+      throw new Error(
+        `Listing price cannot be changed while this goat is ${currentStatus}.`
+      );
+    }
 
     if (!profileChanged && !listingChanged) {
       return true;
@@ -1435,19 +1590,18 @@ export async function upsertGoatFromApp(
     const recordId = generateRecordUuid();
     const listingId = buildListingId(farmerId, rfid);
 
-    // Lightweight path: listing-only edit avoids rewriting Livestock_Profiles / photos
+    // Lightweight path: price-only edit avoids rewriting Livestock_Profiles / photos
     if (!profileChanged && listingChanged) {
       const updatedGoat: GoatProfile = {
         ...target,
         FarmerID: farmerId,
         listingId,
         price: nextPrice,
-        marketplaceStatus: nextStatus,
         listedDate: target.listedDate ?? nowIso,
         listingSyncPending: true,
         sync_status: false,
         queueStatus: 'pending',
-        syncMismatchReasons: ['Marketplace listing changes waiting to sync'],
+        syncMismatchReasons: ['Marketplace price change waiting to sync'],
       };
 
       const updatedGoats = existingGoats.map((g) =>
@@ -1480,7 +1634,7 @@ export async function upsertGoatFromApp(
       return false;
     }
 
-    // Profile changed (with or without listing change)
+    // Profile changed (with or without price change)
     const clearedThisEdit = new Set<ClearableProfileField>();
     if (!nextBirthdate && prevBirthdate) clearedThisEdit.add('Birthdate');
     if (!nextHealthNotes && prevHealthNotes) clearedThisEdit.add('HealthNotes');
@@ -1493,8 +1647,7 @@ export async function upsertGoatFromApp(
       Weight: nextWeight,
       Sex: nextSex,
       listingId,
-      price: nextPrice,
-      marketplaceStatus: nextStatus,
+      price: listingChanged ? nextPrice : prevPrice,
       listedDate: target.listedDate ?? nowIso,
       listingSyncPending: target.listingSyncPending || listingChanged,
       sync_status: false,
@@ -1539,7 +1692,6 @@ export async function upsertGoatFromApp(
         }
         return false;
       }
-      // Drop superseded listing_update entries since this profile_upsert carries the latest listing values
       if (
         listingChanged &&
         entry.RFID_TagID === rfid &&
@@ -1595,7 +1747,8 @@ export async function upsertGoatFromApp(
 }
 
 /**
- * Updates only a goat's Marketplace_Listings price and status offline-first.
+ * Updates only a goat's Marketplace_Listings Price offline-first.
+ * Listing Status is strictly server-managed.
  */
 export async function updateGoatMarketplaceListing(
   farmerId: string,
@@ -1606,6 +1759,14 @@ export async function updateGoatMarketplaceListing(
   const target = localGoats.find((g) => g.RFID_TagID === rfidTagId.trim());
   if (!target) {
     throw new Error(`Goat ${rfidTagId.trim()} not found in local inventory.`);
+  }
+
+  const currentStatus: MarketplaceStatus =
+    target.marketplaceStatus ?? 'Available';
+  if (currentStatus !== 'Available') {
+    throw new Error(
+      `Listing price cannot be edited while this goat is ${currentStatus}.`
+    );
   }
 
   return upsertGoatFromApp(
@@ -1619,7 +1780,6 @@ export async function updateGoatMarketplaceListing(
       Birthdate: target.Birthdate,
       HealthNotes: target.HealthNotes,
       price: input.price,
-      marketplaceStatus: input.status,
     },
     { isCreate: false, forceListingSave: true }
   );
@@ -1629,8 +1789,8 @@ export async function updateGoatMarketplaceListing(
  * Synchronizes all `pending` and `failed` queue records to Firestore's
  * `Livestock_Profiles/{FarmerID}-{RFID_TagID}`, `telemetry_logs`, and
  * `Marketplace_Listings/LIST-{FarmerID}-{RFID_TagID}`, prunes local records
- * deleted in Firestore, and verifies every remaining goat field-by-field
- * against the live database before marking it `Synced`.
+ * deleted in Firestore, surfaces server-lock conflicts cleanly, and verifies
+ * every remaining goat field-by-field before marking it `Synced`.
  */
 export function syncPendingRecords(farmerId: string): Promise<SyncRunResult> {
   if (activeSyncPromise) {
@@ -1697,7 +1857,7 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
     };
   }
 
-  // 1. Refresh Firebase Auth ID token before reading/writing Firestore
+  // 1. Ensure Firebase Auth ID token is available before reading/writing Firestore
   const currentUser = auth.currentUser;
   if (!currentUser || currentUser.uid !== farmerId) {
     return {
@@ -1714,9 +1874,9 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
 
   try {
     await withTimeout(
-      currentUser.getIdToken(true),
+      currentUser.getIdToken(),
       FIRESTORE_TIMEOUT_MS,
-      'Auth token refresh'
+      'Auth token check'
     );
   } catch (err) {
     const revoked = isAuthRevokedError(err);
@@ -1734,6 +1894,10 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
     };
   }
 
+  // 1b. Check live GCash payout configuration once before publishing any listings
+  const payoutSettings = await fetchGcashPayoutSettings(farmerId);
+  const payoutConfigured = Boolean(payoutSettings);
+
   // 2. Upload pending & failed queue items in FIFO order without resurrecting deleted docs
   const profilesCol = collection(db, LIVESTOCK_COLLECTION);
   const itemsToUpload = recoveredQueue.filter(
@@ -1742,6 +1906,7 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
 
   let uploadedAny = false;
   let lastUploadError: string | undefined;
+  const conflicts: string[] = [];
   const deletedInCloudRfids = new Set<string>();
 
   for (const item of itemsToUpload) {
@@ -1835,8 +2000,8 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
           item.payload,
           {
             allowCreate: true,
-            allowRepair: true,
             explicitUpdate: true,
+            payoutConfigured,
           }
         );
 
@@ -1844,6 +2009,10 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
           throw new Error(
             listingResult.error ?? 'Failed to update marketplace listing.'
           );
+        }
+
+        if (listingResult.conflict) {
+          conflicts.push(listingResult.conflict);
         }
 
         const resolvedListing = listingResult.listing;
@@ -1868,19 +2037,9 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
             if (g.RFID_TagID !== item.RFID_TagID) return g;
 
             return {
-              ...g,
               ...(!hasPendingListingUpdate
-                ? {
-                    listingId: resolvedListing.ListingID,
-                    price: resolvedListing.Price,
-                    marketplaceStatus: resolvedListing.Status,
-                    ...(resolvedListing.ListedDate
-                      ? { listedDate: resolvedListing.ListedDate }
-                      : {}),
-                    listingSyncPending: false,
-                    listingMissingInCloud: false,
-                  }
-                : {}),
+                ? applyListingFieldsToGoat(g, resolvedListing)
+                : g),
               // Leave sync_status=false until Step 3+4 reads back and verifies Firestore
               sync_status: false,
               lastSyncedAt: nowIso,
@@ -1911,6 +2070,14 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
       }
 
       // 2a. Create or update account-scoped Livestock_Profiles/{FarmerID}-{RFID_TagID}
+      console.log('[UploadDebug]', {
+        authUid: auth.currentUser?.uid,
+        farmerId,
+        profileDocId,
+        rfid: firestoreProfile.RFID_TagID,
+        payoutConfigured,
+      });
+
       await withTimeout(
         setDoc(profileRef, writePayload, { merge: true }),
         FIRESTORE_TIMEOUT_MS,
@@ -1961,7 +2128,6 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
       }
 
       // 2c. Create or explicitly update Marketplace_Listings/LIST-{FarmerID}-{RFID_TagID}
-      // Only create a missing listing on new creates, BLE creates, or explicit listing edits
       const allowListingCreate =
         Boolean(item.isCreate) || Boolean(item.explicitListingUpdate);
 
@@ -1970,14 +2136,18 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
         item.payload,
         {
           allowCreate: allowListingCreate && !hasLaterPendingListingEdit,
-          allowRepair: allowListingCreate && !hasLaterPendingListingEdit,
           explicitUpdate:
             Boolean(item.explicitListingUpdate) && !hasLaterPendingListingEdit,
+          payoutConfigured,
         }
       );
 
       if (listingResult.error) {
         throw new Error(listingResult.error);
+      }
+
+      if (listingResult.conflict) {
+        conflicts.push(listingResult.conflict);
       }
 
       const resolvedListing = listingResult.listing;
@@ -2003,7 +2173,7 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
           const shouldUpdateProfile =
             !g.recordId || g.recordId === item.recordId;
 
-          const nextRecord: GoatProfile = {
+          let nextRecord: GoatProfile = {
             ...g,
             ...(shouldUpdateProfile
               ? {
@@ -2014,21 +2184,13 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
                 }
               : {}),
             localImages: g.localImages,
-            ...(!hasPendingListingUpdate && resolvedListing
-              ? {
-                  listingId: resolvedListing.ListingID,
-                  price: resolvedListing.Price,
-                  marketplaceStatus: resolvedListing.Status,
-                  ...(resolvedListing.ListedDate
-                    ? { listedDate: resolvedListing.ListedDate }
-                    : {}),
-                  listingSyncPending: false,
-                  listingMissingInCloud: false,
-                }
-              : {}),
             sync_status: false,
             lastSyncedAt: nowIso,
           };
+
+          if (!hasPendingListingUpdate && resolvedListing) {
+            nextRecord = applyListingFieldsToGoat(nextRecord, resolvedListing);
+          }
 
           if (shouldUpdateProfile && item.clearedFields) {
             for (const field of item.clearedFields) {
@@ -2223,25 +2385,48 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
             ? localExisting.localImages
             : remoteProfile.localImages;
 
-        candidate = {
+        const baseCandidate: GoatProfile = {
           ...remoteProfile,
           ImageFile: hadUnuploadedLocalImage
             ? localExisting!.ImageFile
             : remoteProfile.ImageFile,
           ...(preserveLocalImages ? { localImages: preserveLocalImages } : {}),
-          listingId: remoteListing?.ListingID ?? buildListingId(farmerId, rfid),
-          price: remoteListing ? remoteListing.Price : 0,
-          marketplaceStatus: remoteListing ? remoteListing.Status : 'Available',
-          ...(remoteListing?.ListedDate
-            ? { listedDate: remoteListing.ListedDate }
+          ...(typeof localExisting?.openRequestCount === 'number'
+            ? { openRequestCount: localExisting.openRequestCount }
             : {}),
-          listingSyncPending: false,
-          listingMissingInCloud: !remoteListing && !listingReadError,
         };
+
+        candidate = remoteListing
+          ? applyListingFieldsToGoat(baseCandidate, remoteListing)
+          : {
+              ...baseCandidate,
+              listingId: buildListingId(farmerId, rfid),
+              price: 0,
+              marketplaceStatus: 'Available',
+              activeTransactionId: null,
+              lockedPrice: null,
+              paymentExpiresAt: null,
+              saleChannel: null,
+              soldTransactionId: null,
+              soldAt: null,
+              listingSyncPending: false,
+              listingMissingInCloud: !listingReadError,
+            };
       } else {
-        // Preserve unsent local edits while checking whether they match DB
+        // Preserve unsent local edits while mirroring authoritative server-managed fields
         candidate = {
           ...(localExisting ?? remoteProfile),
+          ...(remoteListing
+            ? {
+                marketplaceStatus: remoteListing.Status,
+                activeTransactionId: remoteListing.ActiveTransactionId ?? null,
+                lockedPrice: remoteListing.LockedPrice ?? null,
+                paymentExpiresAt: remoteListing.PaymentExpiresAt ?? null,
+                saleChannel: remoteListing.SaleChannel ?? null,
+                soldTransactionId: remoteListing.SoldTransactionId ?? null,
+                soldAt: remoteListing.SoldAt ?? null,
+              }
+            : {}),
           listingMissingInCloud: !remoteListing && !listingReadError,
         };
       }
@@ -2324,5 +2509,6 @@ async function runSyncInternal(farmerId: string): Promise<SyncRunResult> {
     lastSyncedAt: finalState.lastSyncedAt,
     needsReauth: false,
     error: lastUploadError,
+    ...(conflicts.length > 0 ? { conflicts } : {}),
   };
 }

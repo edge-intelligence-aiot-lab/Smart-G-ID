@@ -22,6 +22,7 @@ export interface FarmerProfile {
   FullName: string;
   ContactNumber: string;
   FarmLocation: string;
+  PayoutConfigured?: boolean;
   CreatedAt?: string;
 }
 
@@ -31,6 +32,7 @@ export interface CachedFarmerSession {
   fullName: string;
   contactNumber: string;
   farmLocation: string;
+  payoutConfigured?: boolean;
   signedInAt: number;
 }
 
@@ -49,6 +51,10 @@ export async function fetchFarmerProfile(
         typeof data.ContactNumber === 'string' ? data.ContactNumber : '',
       FarmLocation:
         typeof data.FarmLocation === 'string' ? data.FarmLocation : '',
+      PayoutConfigured:
+        typeof data.PayoutConfigured === 'boolean'
+          ? data.PayoutConfigured
+          : undefined,
       CreatedAt: typeof data.CreatedAt === 'string' ? data.CreatedAt : undefined,
     };
   } catch {
@@ -75,12 +81,18 @@ export function buildFarmerSession(
 
   const farmLocation = profile?.FarmLocation || fallback?.farmLocation || '';
 
+  const payoutConfigured =
+    typeof profile?.PayoutConfigured === 'boolean'
+      ? profile.PayoutConfigured
+      : Boolean(fallback?.payoutConfigured);
+
   return {
     uid: user.uid,
     farmerId: profile?.FarmerID || user.uid,
     fullName,
     contactNumber,
     farmLocation,
+    payoutConfigured,
     signedInAt: fallback?.signedInAt ?? Date.now(),
   };
 }
@@ -115,12 +127,30 @@ export async function loadCachedSession(): Promise<CachedFarmerSession | null> {
         typeof parsed.contactNumber === 'string' ? parsed.contactNumber : '',
       farmLocation:
         typeof parsed.farmLocation === 'string' ? parsed.farmLocation : '',
+      payoutConfigured:
+        typeof parsed.payoutConfigured === 'boolean'
+          ? parsed.payoutConfigured
+          : false,
       signedInAt:
         typeof parsed.signedInAt === 'number' ? parsed.signedInAt : Date.now(),
     };
   } catch {
     return null;
   }
+}
+
+export async function updateCachedSessionPayoutConfigured(
+  payoutConfigured: boolean
+): Promise<CachedFarmerSession | null> {
+  const existing = await loadCachedSession();
+  if (!existing) return null;
+
+  const updated: CachedFarmerSession = {
+    ...existing,
+    payoutConfigured,
+  };
+  await saveCachedSession(updated);
+  return updated;
 }
 
 export async function clearCachedSession(): Promise<void> {
